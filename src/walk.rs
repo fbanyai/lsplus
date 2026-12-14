@@ -141,6 +141,7 @@ pub fn walk<W: Write>(root: &Path, display_base: &str, filter: &Filter, sink: &m
         }
         sink.push(item)?;
     }
+    sink.end_group()?;
 
     if !subdirs.is_empty() && sink.wants_more() {
         let (tx, rx) = mpsc::channel::<Vec<Item>>();
@@ -163,6 +164,11 @@ pub fn walk<W: Write>(root: &Path, display_base: &str, filter: &Filter, sink: &m
                         result = Err(e);
                         break 'recv;
                     }
+                }
+                // One batch is one complete directory: print its `-l` group now.
+                if let Err(e) = sink.end_group() {
+                    result = Err(e);
+                    break 'recv;
                 }
             }
             // `rx` is dropped here: workers see a closed channel and the stop flag, and end.

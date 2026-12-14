@@ -6,7 +6,7 @@ use clap::ValueEnum;
 use owo_colors::{OwoColorize, Style};
 use serde::Serialize;
 
-use crate::filter::{entry_type, extension, EntryType, TICKS_PER_SECOND, UNIX_EPOCH_FILETIME};
+use crate::filter::{entry_type, extension, now_filetime, EntryType, TICKS_PER_SECOND, UNIX_EPOCH_FILETIME};
 use crate::index::attr;
 use crate::ntfs::meta::FileMeta;
 use crate::ntfs::sys;
@@ -30,6 +30,16 @@ impl Item {
 
     pub fn name(&self) -> &str {
         self.path.get(self.name_start..).unwrap_or(&self.path)
+    }
+
+    /// The directory part of the display path, without the last separator.
+    /// A drive root keeps its backslash (`C:\`). Empty for a name without a directory.
+    pub fn dir(&self) -> &str {
+        let d = self.path.get(..self.name_start).unwrap_or("");
+        match d.strip_suffix(['\\', '/']) {
+            Some(t) if !t.is_empty() && !t.ends_with(':') => t,
+            _ => d,
+        }
     }
 
     /// The size of a file. Directories have no size.
@@ -139,10 +149,21 @@ pub fn format_utc(ft: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}Z", sod / 3_600, sod % 3_600 / 60, sod % 60)
 }
 
-fn format_local(ft: i64) -> String {
-    match sys::filetime_to_local(ft) {
-        Some(t) => format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute),
-        None => "-".to_string(),
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/// About six months, like `ls`: older or future times show the year, not the clock time.
+const HALF_YEAR: i64 = (365 * 86_400 / 2) * TICKS_PER_SECOND;
+
+/// A FILETIME in local time, in the `ls -l` style: `Dec 12 09:33`, or `Dec 12  2025` when
+/// it is more than six months old or in the future. Always 12 characters.
+pub fn ls_time(ft: i64, now: i64) -> String {
+    let Some(t) = sys::filetime_to_local(ft) else {
+        return format!("{:<12}", "?");
+    };
+    let month = usize::from(t.month).checked_sub(1).and_then(|m| MONTHS.get(m)).copied().unwrap_or("???");
+    if ft <= now && now - ft < HALF_YEAR {
+        format!("{month} {:>2} {:02}:{:02}", t.day, t.hour, t.minute)
+    } else {
+        format!("{month} {:>2}  {:>4}", t.day, t.year)
     }
 }
 
@@ -152,25 +173,6 @@ fn type_name(attrs: u32) -> &'static str {
         EntryType::Dir => "dir",
         EntryType::Link => "link",
     }
-}
-
-/// Five attribute letters: type (`d`, `l` or `-`), then `r`, `h`, `s`, `a`.
-pub fn attr_string(attrs: u32) -> String {
-    let kind = match entry_type(attrs) {
-        EntryType::File => '-',
-        EntryType::Dir => 'd',
-        EntryType::Link => 'l',
-    };
-    let flag = |bit, c| if attrs & bit != 0 { c } else { '-' };
-    [
-        kind,
-        flag(attr::READONLY, 'r'),
-        flag(attr::HIDDEN, 'h'),
-        flag(attr::SYSTEM, 's'),
-        flag(attr::ARCHIVE, 'a'),
-    ]
-    .iter()
-    .collect()
 }
 
 fn csv_field(s: &str) -> String {
@@ -215,11 +217,51 @@ pub struct Printer<W: Write> {
     color: bool,
     human: bool,
     wrote_header: bool,
+    now: i64,
 }
 
 impl<W: Write> Printer<W> {
     pub fn new(out: W, format: Format, color: bool, human: bool) -> Self {
-        Self { out, format, color, human, wrote_header: false }
+        Self { out, format, color, human, wrote_header: false, now: now_filetime() }
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    fn write_name(&mut self, item: &Item) -> io::Result<()> {
+        match style_for(item).filter(|_| self.color) {
+            Some(style) => write!(self.out, "{}", item.name().style(style)),
+            None => self.out.write_all(item.name().as_bytes()),
+        }
+    }
+
+    /// One `-l` row: time, size (right-aligned to `width`), name.
+    fn write_row(&mut self, item: &Item, size: &str, width: usize) -> io::Result<()> {
+        let time = item.meta.map_or_else(|| format!("{:<12}", "?"), |m| ls_time(m.mtime, self.now));
+        write!(self.out, "{time} {size:>width$} ")?;
+        self.write_name(item)?;
+        self.out.write_all(b"\n")
+    }
+
+    /// One `-l` group, like `ls -l`: an optional `header:` line, a `total` line (the sum of
+    /// the file sizes), then one row for each item. Groups after the first start with a blank line.
+    pub fn print_group(&mut self, header: Option<&str>, items: &[Item], first: bool) -> io::Result<()> {
+        if let Some(h) = header {
+            if !first {
+                self.out.write_all(b"\n")?;
+            }
+            writeln!(self.out, "{h}:")?;
+        }
+        let total: u64 = items.iter().filter_map(Item::file_size).sum();
+        let total = if self.human { human_size(total) } else { total.to_string() };
+        writeln!(self.out, "total {total}")?;
+        let sizes: Vec<String> = items.iter().map(|it| self.size_text(it)).collect();
+        let width = sizes.iter().map(String::len).max().unwrap_or(0);
+        for (item, size) in items.iter().zip(&sizes) {
+            self.write_row(item, size, width)?;
+        }
+        Ok(())
     }
 
     fn write_path(&mut self, item: &Item) -> io::Result<()> {
@@ -233,9 +275,8 @@ impl<W: Write> Printer<W> {
         match (item.file_size(), item.meta) {
             (Some(n), _) if self.human => human_size(n),
             (Some(n), _) => n.to_string(),
-            (None, Some(_)) => "-".to_string(),
-            (None, None) if item.attrs & attr::DIRECTORY != 0 => "-".to_string(),
-            (None, None) => "?".to_string(),
+            (None, _) if item.attrs & attr::DIRECTORY != 0 => "<DIR>".to_string(),
+            (None, _) => "?".to_string(),
         }
     }
 
@@ -250,12 +291,9 @@ impl<W: Write> Printer<W> {
                 self.out.write_all(b"\0")
             }
             Format::Long => {
+                // The sink sends `-l` items as groups; a single item is one row.
                 let size = self.size_text(item);
-                let time = item.meta.map_or_else(|| "-".to_string(), |m| format_local(m.mtime));
-                let width = if self.human { 6 } else { 14 };
-                write!(self.out, "{} {size:>width$} {time:<16} ", attr_string(item.attrs))?;
-                self.write_path(item)?;
-                self.out.write_all(b"\n")
+                self.write_row(item, &size, 0)
             }
             Format::Json => {
                 let json = JsonItem {
@@ -290,7 +328,19 @@ impl<W: Write> Printer<W> {
     }
 }
 
+/// Sort key that puts the `-l` groups in `ls -lR` order: each directory before its
+/// subdirectories (the separator maps to a character below every name character), case
+/// ignored, and the exact directory as a tie-break so that two names that differ only in
+/// case never interleave.
+pub fn group_key(item: &Item) -> (String, String) {
+    let dir = item.dir();
+    (dir.to_lowercase().replace(['\\', '/'], "\u{1}"), dir.to_string())
+}
+
 /// Receives results: streams them, or buffers them to sort, and applies `--limit` and `--count`.
+///
+/// With `-l`, the sink groups adjacent items of the same directory and prints each group
+/// like `ls -l`. `--sort` and `--reverse` then apply inside each group.
 pub struct Sink<W: Write> {
     printer: Printer<W>,
     sort: Option<SortKey>,
@@ -299,15 +349,82 @@ pub struct Sink<W: Write> {
     count_only: bool,
     buffered: Vec<Item>,
     matches: u64,
+    grouped: bool,
+    headers: bool,
+    group: Vec<Item>,
+    groups_printed: u64,
+    live: bool,
 }
 
 impl<W: Write> Sink<W> {
     pub fn new(printer: Printer<W>, sort: Option<SortKey>, reverse: bool, limit: Option<u64>, count_only: bool) -> Self {
-        Self { printer, sort, reverse, limit, count_only, buffered: Vec::new(), matches: 0 }
+        let grouped = printer.format() == Format::Long && !count_only;
+        Self {
+            printer,
+            sort,
+            reverse,
+            limit,
+            count_only,
+            buffered: Vec::new(),
+            matches: 0,
+            grouped,
+            headers: false,
+            group: Vec::new(),
+            groups_printed: 0,
+            live: false,
+        }
     }
 
+    /// Prints a `directory:` line in front of each `-l` group (for recursive listings).
+    pub fn with_headers(mut self, headers: bool) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// Flushes after each line or group, so that a terminal shows results as they are found.
+    pub fn with_live_flush(mut self, live: bool) -> Self {
+        self.live = live;
+        self
+    }
+
+    /// `true` when `-l` output is grouped by directory.
+    pub fn grouped(&self) -> bool {
+        self.grouped
+    }
+
+    /// `true` when all results must arrive before the first one prints. With `-l`, only a
+    /// global top N (`--limit` with `--sort` or `--reverse`) needs this; otherwise the order
+    /// options act inside each group, which gives the same entries.
     fn buffering(&self) -> bool {
-        !self.count_only && (self.sort.is_some() || self.reverse)
+        let ordered = self.sort.is_some() || self.reverse;
+        !self.count_only && ordered && (!self.grouped || self.limit.is_some())
+    }
+
+    fn live_flush(&mut self) -> io::Result<()> {
+        if self.live {
+            self.printer.flush()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Prints the current `-l` group. Engines call this when a directory is complete.
+    pub fn end_group(&mut self) -> io::Result<()> {
+        if self.group.is_empty() {
+            return Ok(());
+        }
+        let mut items = std::mem::take(&mut self.group);
+        sort_items(&mut items, self.sort.unwrap_or(SortKey::Name));
+        if self.reverse {
+            items.reverse();
+        }
+        let header = items
+            .first()
+            .filter(|_| self.headers)
+            .map(|it| if it.dir().is_empty() { ".".to_string() } else { it.dir().to_string() });
+        self.printer.print_group(header.as_deref(), &items, self.groups_printed == 0)?;
+        self.groups_printed += 1;
+        self.live_flush()
     }
 
     /// `false` when more results change nothing (the limit is reached).
@@ -327,11 +444,20 @@ impl<W: Write> Sink<W> {
         if self.count_only {
             return Ok(());
         }
-        self.printer.print(&item)
+        if self.grouped {
+            if self.group.first().is_some_and(|g| g.dir() != item.dir()) {
+                self.end_group()?;
+            }
+            self.group.push(item);
+            return Ok(());
+        }
+        self.printer.print(&item)?;
+        self.live_flush()
     }
 
     /// Sorts and prints buffered results, prints the count, and flushes. Returns the number of matches.
     pub fn finish(mut self) -> io::Result<u64> {
+        self.end_group()?;
         if self.buffering() {
             let mut items = std::mem::take(&mut self.buffered);
             if let Some(key) = self.sort {
@@ -341,10 +467,24 @@ impl<W: Write> Sink<W> {
                 items.reverse();
             }
             let take = self.limit.map_or(items.len(), |l| items.len().min(usize::try_from(l).unwrap_or(usize::MAX)));
-            for item in &items[..take] {
-                self.printer.print(item)?;
-            }
+            items.truncate(take);
             self.matches = take as u64;
+            if self.grouped {
+                // The top N is chosen; now print it in directory groups. The stable sort keeps
+                // the chosen order inside each directory.
+                items.sort_by_cached_key(group_key);
+                for item in items {
+                    if self.group.first().is_some_and(|g| g.dir() != item.dir()) {
+                        self.end_group()?;
+                    }
+                    self.group.push(item);
+                }
+                self.end_group()?;
+            } else {
+                for item in &items {
+                    self.printer.print(item)?;
+                }
+            }
         }
         if self.count_only {
             self.printer.write_count(self.matches)?;
@@ -405,13 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn attribute_letters() {
-        assert_eq!(attr_string(attr::DIRECTORY | attr::HIDDEN), "d-h--");
-        assert_eq!(attr_string(attr::ARCHIVE | attr::READONLY | attr::SYSTEM), "-r-sa");
-        assert_eq!(attr_string(attr::REPARSE_POINT | attr::DIRECTORY), "l----");
-    }
-
-    #[test]
     fn plain_and_null_output() {
         let items = [item("a.txt", attr::ARCHIVE, 1, 0), item(r"d\b c", attr::DIRECTORY, 0, 0)];
         assert_eq!(render(Format::Plain, false, &items), "a.txt\nd\\b c\n");
@@ -446,12 +579,101 @@ mod tests {
     }
 
     #[test]
-    fn long_output_columns() {
+    fn long_row_shows_time_size_and_name() {
         let text = render(Format::Long, true, &[item(r"x\big.iso", attr::ARCHIVE, 3 << 30, T_SAMPLE)]);
-        assert!(text.starts_with("----a   3.0G 2025-12-1"), "{text}");
-        assert!(text.ends_with(" x\\big.iso\n"));
+        assert!(text.contains("  2025 3.0G big.iso\n") || text.contains("  2025 3.0G big.iso"), "{text:?}");
+        assert_eq!(text.find(" 3.0G"), Some(12), "the time column is 12 characters: {text:?}");
         let dir = render(Format::Long, false, &[Item::new("d".into(), attr::DIRECTORY, None)]);
-        assert!(dir.starts_with("d----              - -"), "{dir}");
+        assert_eq!(dir, "?            <DIR> d\n");
+    }
+
+    #[test]
+    fn ls_time_shows_clock_for_recent_and_year_for_old() {
+        let now = now_filetime();
+        let recent = ls_time(now - 3_600 * TICKS_PER_SECOND, now);
+        assert_eq!(recent.len(), 12);
+        assert_eq!(&recent[9..10], ":", "{recent}");
+        let old = ls_time(now - 400 * 86_400 * TICKS_PER_SECOND, now);
+        assert_eq!(old.len(), 12);
+        assert!(old.ends_with(&(sys::filetime_to_local(now).unwrap().year - 1).to_string()), "{old}");
+        let future = ls_time(now + 30 * 86_400 * TICKS_PER_SECOND, now);
+        assert!(!future.contains(':'), "a future time shows the year: {future}");
+    }
+
+    #[test]
+    fn item_dir_keeps_drive_root() {
+        assert_eq!(Item::new(r"C:\x.txt".into(), 0, None).dir(), r"C:\");
+        assert_eq!(Item::new(r"C:\a\x.txt".into(), 0, None).dir(), r"C:\a");
+        assert_eq!(Item::new("x.txt".into(), 0, None).dir(), "");
+        assert_eq!(Item::new("src/x".into(), 0, None).dir(), "src");
+    }
+
+    fn grouped_run(headers: bool, sort: Option<SortKey>, reverse: bool, limit: Option<u64>, items: Vec<Item>) -> (u64, Vec<String>) {
+        let mut out = Vec::new();
+        let printer = Printer::new(&mut out, Format::Long, false, false);
+        let mut sink = Sink::new(printer, sort, reverse, limit, false).with_headers(headers);
+        assert!(sink.grouped());
+        for it in items {
+            sink.push(it).unwrap();
+        }
+        let n = sink.finish().unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // Drop the 12-character time column, which depends on the time zone.
+        let lines = text.lines().map(|l| if l.len() > 13 && !l.ends_with(':') && !l.starts_with("total") { l[13..].to_string() } else { l.to_string() }).collect();
+        (n, lines)
+    }
+
+    fn tree_items() -> Vec<Item> {
+        let t = now_filetime();
+        vec![
+            item(r"a\y.txt", attr::ARCHIVE, 2, t),
+            item(r"a\x.txt", attr::ARCHIVE, 100, t),
+            item(r"a\sub", attr::DIRECTORY, 0, t),
+            item(r"a\sub\z.txt", attr::ARCHIVE, 5, t),
+        ]
+    }
+
+    #[test]
+    fn grouped_output_like_ls_lr() {
+        let (n, lines) = grouped_run(true, None, false, None, tree_items());
+        assert_eq!(n, 4);
+        assert_eq!(lines, ["a:", "total 102", "<DIR> sub", "  100 x.txt", "    2 y.txt", "", r"a\sub:", "total 5", "5 z.txt"]);
+    }
+
+    #[test]
+    fn grouped_output_without_headers_sorts_and_limits_in_groups() {
+        let (_, lines) = grouped_run(false, None, false, None, tree_items()[..2].to_vec());
+        assert_eq!(lines, ["total 102", "100 x.txt", "  2 y.txt"]);
+        let (_, by_size) = grouped_run(false, Some(SortKey::Size), true, None, tree_items()[..2].to_vec());
+        assert_eq!(by_size, ["total 102", "100 x.txt", "  2 y.txt"]);
+        let (_, by_size_up) = grouped_run(false, Some(SortKey::Size), false, None, tree_items()[..2].to_vec());
+        assert_eq!(by_size_up, ["total 102", "  2 y.txt", "100 x.txt"]);
+        let (n, limited) = grouped_run(true, None, false, Some(1), tree_items());
+        assert_eq!(n, 1);
+        assert_eq!(limited, ["a:", "total 2", "2 y.txt"], "without a sort, the limit takes the first arrivals");
+    }
+
+    #[test]
+    fn grouped_top_n_is_global() {
+        let (n, lines) = grouped_run(true, Some(SortKey::Size), true, Some(2), tree_items());
+        assert_eq!(n, 2);
+        assert_eq!(lines, ["a:", "total 100", "100 x.txt", "", r"a\sub:", "total 5", "5 z.txt"]);
+    }
+
+    #[test]
+    fn group_key_separates_case_variants_and_orders_depth_first() {
+        let k = |p: &str| group_key(&Item::new(p.to_string(), 0, None));
+        assert_ne!(k(r"kv\Kx\f"), k(r"kv\kx\f"));
+        assert_ne!(k("kv\\\u{212A}x\\f"), k(r"kv\kx\f"));
+        assert!(k(r"a\f") < k(r"a\b\f"));
+        assert!(k(r"a\b\f") < k(r"a-x\f"), "a subdirectory comes before a sibling with a lower character");
+    }
+
+    #[test]
+    fn count_is_not_grouped() {
+        let mut out = Vec::new();
+        let sink = Sink::new(Printer::new(&mut out, Format::Long, false, false), None, false, None, true);
+        assert!(!sink.grouped());
     }
 
     #[test]

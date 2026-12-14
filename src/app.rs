@@ -16,7 +16,7 @@ use crate::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSourc
 use crate::ntfs::sys;
 use crate::ntfs::volume::{self, strip_verbatim, Volume};
 use crate::ntfs::NtfsError;
-use crate::output::{join_display, Format, Item, Printer, Sink, SortKey};
+use crate::output::{group_key, join_display, Format, Item, Printer, Sink, SortKey};
 use crate::walk;
 
 /// Which engine to use. `Auto` is the CLI behavior; tests force one engine.
@@ -189,7 +189,9 @@ pub fn run<W: Write>(cli: &Cli, engine: EngineChoice, out: W, stdout_is_terminal
     }
 
     let printer = Printer::new(out, opts.format, opts.color, opts.human);
-    let mut sink = Sink::new(printer, opts.sort, opts.reverse, opts.limit, opts.count);
+    let mut sink = Sink::new(printer, opts.sort, opts.reverse, opts.limit, opts.count)
+        .with_headers(opts.filter.max_depth > 1)
+        .with_live_flush(stdout_is_terminal);
 
     let want_mft = match engine {
         EngineChoice::Walk => false,
@@ -328,6 +330,9 @@ fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats:
     let mut pending: Vec<(Item, u64)> = Vec::new();
     let mut full = String::new();
     let mut meta_time = Duration::ZERO;
+    // `-l` groups need all matches of a directory together, so they are sorted first.
+    let grouped = sink.grouped();
+    let mut collected: Vec<(Item, u64)> = Vec::new();
 
     // The name checks need no shared state, so they run in parallel. `collect` keeps the order.
     let candidates: Vec<u32> = (0..index.len() as u32)
@@ -356,15 +361,21 @@ fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats:
             continue;
         }
         let rel = full.get(scope_path.len()..).unwrap_or("").trim_start_matches('\\');
-        let item = Item::new(join_display(&opts.display_base, rel), attrs, None);
-        match meta_src {
-            Some(src) => {
-                pending.push((item, index.frn(i)));
-                if pending.len() >= META_BATCH {
-                    meta_time += flush_pending(&mut pending, src, filter, sink)?;
-                }
+        let entry = (Item::new(join_display(&opts.display_base, rel), attrs, None), index.frn(i));
+        if grouped {
+            collected.push(entry);
+            continue;
+        }
+        meta_time += feed(entry, meta_src, &mut pending, filter, sink)?;
+    }
+    if grouped {
+        // `ls -lR` order: each directory before its subdirectories (see `group_key`).
+        collected.sort_by_cached_key(|(it, _)| (group_key(it), it.name().to_lowercase()));
+        for entry in collected {
+            if !sink.wants_more() {
+                break;
             }
-            None => sink.push(item)?,
+            meta_time += feed(entry, meta_src, &mut pending, filter, sink)?;
         }
     }
     if let Some(src) = meta_src {
@@ -372,6 +383,23 @@ fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats:
         stats.phases.push(("metadata", meta_time));
     }
     Ok(())
+}
+
+/// Sends one match on: to the metadata batch when the output needs metadata, else to the sink.
+fn feed<W: Write>(entry: (Item, u64), meta_src: Option<&dyn MetadataSource>, pending: &mut Vec<(Item, u64)>, filter: &Filter, sink: &mut Sink<W>) -> io::Result<Duration> {
+    match meta_src {
+        Some(src) => {
+            pending.push(entry);
+            if pending.len() >= META_BATCH {
+                return flush_pending(pending, src, filter, sink);
+            }
+            Ok(Duration::ZERO)
+        }
+        None => {
+            sink.push(entry.0)?;
+            Ok(Duration::ZERO)
+        }
+    }
 }
 
 /// Fetches metadata for a batch in parallel, then filters and pushes in order.

@@ -11,6 +11,7 @@
 - [Requirements](#requirements)
 - [Build](#build)
 - [Usage](#usage)
+- [Long format](#long-format)
 - [Engines and elevation](#engines-and-elevation)
 - [Cache](#cache)
 - [Options](#options)
@@ -104,6 +105,30 @@ When stdout is a terminal, lsplus ends with one line on stderr that gives the nu
 
 When `PATH` is a bare drive such as `C:`, lsplus lists the current directory of that drive and prints absolute paths (`C:\Program Files\...`).
 
+## Long format
+
+`-l` prints like `ls -l`. Each directory is one group: a `total` line (the sum of the file sizes in the group), then one row for each entry with the local last-write time, the size and the name. A directory shows `<DIR>` in the size column. A time older than about six months, or in the future, shows the year in place of the clock time. With `-H`, the sizes and the totals are human-readable.
+
+With `-r`, each group starts with a `directory:` line, like `ls -lR`:
+
+```text
+C:\Projects\app:
+total 2010
+Dec 12 09:33 <DIR> src
+Dec 12 09:33  2000 Cargo.toml
+Dec 11 17:02    10 README.md
+
+C:\Projects\app\src:
+total 3100
+Dec 12 09:33  100 lib.rs
+Dec 12 09:34 3000 main.rs
+```
+
+- The MFT engine prints the directories in `ls -lR` order (each directory before its subdirectories), with the names sorted in each group. The fast name match finishes first, then the groups print one by one while lsplus reads the sizes and times.
+- The directory walk prints each group when it has read that directory, so the first group comes at once. The groups come in the order in which the directories are read.
+- `--sort` and `--reverse` act inside each group. `--limit` counts entries, not groups. With `--sort` or `--reverse`, `--limit N` takes the top N of all results first, then prints them in groups, so `-l -r --sort size --reverse --limit 20` shows the 20 largest files.
+- When stdout is a terminal, lsplus flushes the output after each line or group, so that results show as they are found.
+
 ## Engines and elevation
 
 lsplus has two engines.
@@ -161,7 +186,7 @@ To limit disk writes, lsplus writes the cache file again only after a full resca
 | `--newer 7d`                    | Changed after this time: `30s`, `15m`, `12h`, `7d`, `2w`, or a local date `YYYY-MM-DD`            |
 | `--older 2026-01-01`            | Changed before this time (same values as `--newer`)                                               |
 | `-a`, `--all`                   | Include hidden and system entries, and enter hidden and system directories                        |
-| `-l`, `--long`                  | Attributes, size, local last-write time, path                                                     |
+| `-l`, `--long` | Like `ls -l`: last-write time, size and name, grouped by directory (see [Long format](#long-format)) |
 | `-1`                            | One entry per line (this is also the default)                                                     |
 | `--json`                        | NDJSON: one object per line (`path`, `name`, `type`, `attributes`, `size`, `mtime` in UTC)        |
 | `--csv`                         | CSV with the header `path,type,size,mtime,attributes`                                             |
@@ -268,7 +293,7 @@ On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets it
 - **Hard links**: the enumeration gives one name for each MFT record. A file with more than one hard link shows one of its names only.
 - **Elevation**: the MFT engine needs administrator rights. Without them, lsplus uses the directory walk.
 - **Cold start on a large volume**: the first enumeration reads the full MFT. On a disk with a large MFT, this takes seconds or more. Use `--cache` for repeated searches.
-- **Order**: without `--sort`, the MFT engine prints in MFT order. The directory walk prints the entries of `PATH` first, and the order below it changes from run to run.
+- **Order**: without `--sort`, the MFT engine prints in MFT order. The directory walk prints the entries of `PATH` first, and the order below it changes from run to run. With `-l`, the MFT engine sorts the groups like `ls -lR`; the directory walk prints each group when its directory is read.
 - **Orphans**: an entry whose parent is not in the index shows under `<volume>\<orphan>\`. It appears only when `PATH` is the volume root.
 - **Case folding**: smart case with an ASCII pattern uses ASCII case folding. A pattern with non-ASCII letters uses Unicode case folding.
 - **Times**: `-l` shows the local time. `--json` and `--csv` show UTC. `--newer` and `--older` read a date as local midnight.
@@ -289,6 +314,7 @@ On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets it
 - **Non-recursive listing uses the walk**: one directory is faster to read with `FindFirstFileExW` than a full volume enumeration.
 - **Cache writes**: lsplus writes the cache after a full rescan or after 20,000 journal records, not on each run, because a rewrite of a large index costs more than a short journal replay.
 - **Glob detection**: a pattern with `*` or `?` is a glob without `-g`. These characters are not valid in Windows names, so a substring with them can never match. `[` and `{` alone do not switch the mode, and in an auto glob they match themselves, because they are valid in names (for example GUID folders).
+- **Grouped long format**: `-l` groups adjacent entries of one directory in the sink. The MFT engine sorts its matches by directory first; the walk sends one batch for each directory, so each batch is one group. This keeps streaming output with no second pass.
 - **Fast caseless match**: an ASCII pattern uses `memchr2` on the first byte plus an ASCII case-insensitive compare. This is 3 times faster than a case-insensitive regex on short names.
 - **Pinned versions**: `windows` is pinned to 0.58.0, and the other crates to exact versions. No crate is added beyond the requested list, except `criterion` as a dev-dependency for the benchmark.
 

@@ -157,6 +157,26 @@ fn json_and_csv_output() {
 }
 
 #[test]
+fn long_format_groups_by_directory() {
+    let t = tree();
+    let base = t.arg();
+    let (n, out) = run(WALK, &["-l", "-r", &base]);
+    assert_eq!(n, 11);
+    let src_header = format!("{base}\\src:");
+    assert!(out.starts_with(&format!("{base}:\ntotal 2010\n")), "{out}");
+    let src_at = out.find(&src_header).expect("a src: header");
+    let src_group: Vec<&str> = out[src_at..].lines().take(5).collect();
+    assert_eq!(src_group[1], "total 3100");
+    assert!(src_group[2].ends_with("<DIR> deep"), "{src_group:?}");
+    assert!(src_group[3].ends_with(" 100 lib.rs"), "{src_group:?}");
+    assert!(src_group[4].ends_with("3000 main.rs"), "{src_group:?}");
+    assert!(out.contains(&format!("\n\n{base}\\src\\deep\\inner:\ntotal 5\n")), "{out}");
+    let (_, flat) = run(WALK, &["-l", &base]);
+    assert!(flat.starts_with("total 2010\n"), "no header without -r: {flat}");
+    assert!(!flat.contains(':') || !flat.lines().any(|l| l.ends_with(':')));
+}
+
+#[test]
 fn print0_sort_limit_and_count() {
     let t = tree();
     let base = t.arg();
