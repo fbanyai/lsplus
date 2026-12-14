@@ -1,0 +1,302 @@
+# lsplus
+
+`lsplus` is an `ls` / `find` replacement for Windows. For a recursive search on a local NTFS volume, it reads the NTFS metadata directly (`FSCTL_ENUM_USN_DATA`). It does not walk the directories. For other cases, it uses a parallel directory walk.
+
+- One directory: it behaves like `ls`.
+- A full volume: it behaves like `find` or `locate`.
+- It is read-only. It opens the volume and the files with read access only (`GENERIC_READ` on the volume, `FILE_READ_ATTRIBUTES` on files). It writes nothing to the scanned volume. The only file it writes is the optional `--cache` file.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Build](#build)
+- [Usage](#usage)
+- [Engines and elevation](#engines-and-elevation)
+- [Cache](#cache)
+- [Options](#options)
+- [Tests](#tests)
+- [Benchmarks](#benchmarks)
+- [Known limits](#known-limits)
+- [Design decisions](#design-decisions)
+- [Remaining risks](#remaining-risks)
+
+## Requirements
+
+- Windows 10/11 or Windows Server 2019 and later, x86_64.
+- Rust stable 1.80 or later, with the `x86_64-pc-windows-msvc` target.
+- For the fast path: an elevated prompt (Run as administrator).
+
+## Build
+
+```powershell
+cargo build --release
+```
+
+The binary is `target\release\lsplus.exe`. It is one file and needs no runtime. The release profile uses `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` and `strip = true`.
+
+## Usage
+
+```text
+lsplus [OPTIONS] [PATH] [PATTERN]
+```
+
+- `PATH` is the directory to list or search. The default is the current directory. The results stay in this subtree, also when lsplus reads the full volume.
+- `PATTERN` is a substring of the name by default, with smart case.
+- With one argument, an existing directory is the `PATH`. Any other value is the `PATTERN`. To search a pattern that is also a directory name, give both: `lsplus . src`.
+
+### Examples
+
+```powershell
+# List the current directory
+lsplus
+
+# Long format with human-readable sizes
+lsplus -l -H C:\Projects
+
+# Find all names that contain "invoice" (any case) on drive D:
+lsplus -r D:\ invoice
+
+# Rust and TOML files below the current directory
+lsplus -r --ext rs,toml
+
+# Glob on the name, regex on the name
+lsplus -r -g "*.log" C:\Logs
+lsplus -r -e "^report_\d{4}\.pdf$" D:\Archive
+
+# Glob on the full path (use / or \ as the separator)
+lsplus -r -p -g "**/src/**/*.rs" C:\Code
+
+# Directories only, two levels deep
+lsplus --max-depth 2 -t d C:\Users
+
+# Files larger than 1 GiB, changed in the last 7 days
+lsplus -r -t f --size +1G --newer 7d C:\
+
+# Files changed before 2026-01-01 (local time)
+lsplus -r --older 2026-01-01 D:\Backup
+
+# The 20 largest files, with sizes
+lsplus -r -t f --sort size --reverse --limit 20 -l -H C:\
+
+# Machine output: NDJSON, CSV, NUL-separated paths
+lsplus -r --json C:\Data > files.ndjson
+lsplus -r --csv C:\Data > files.csv
+lsplus -r -0 C:\Data .rs | xargs -0 -n1 echo
+
+# Only the number of matches, with timings on stderr
+lsplus -r --count --stats C:\ .dll
+
+# Keep an index and update it from the USN journal on the next run
+lsplus -r --cache C:\ report
+```
+
+### Exit codes
+
+| Code | Meaning                                                   |
+| ---- | --------------------------------------------------------- |
+| 0    | One or more matches                                       |
+| 1    | No matches                                                |
+| 2    | Error (bad option, missing path, `--require-mft` failure) |
+
+A closed pipe (`lsplus -r C:\ | head`) stops the output without an error message.
+
+## Engines and elevation
+
+lsplus has two engines.
+
+| Engine         | When                                                                                                     | Speed                                                        |
+| -------------- | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| MFT            | Recursive search (`-r` or `--max-depth`), `--require-mft` or `--cache`, on a local NTFS volume, elevated | Reads all records of the volume in one pass                  |
+| Directory walk | A non-recursive listing; or the MFT engine is not available                                              | Parallel `FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH` |
+
+The MFT engine needs administrator rights, because it opens the volume device (`\\.\C:`). lsplus never asks for elevation and never shows a UAC prompt. If it cannot use the MFT engine, it prints one line on stderr and uses the directory walk:
+
+```text
+lsplus: using the directory walk, not the MFT: CreateFileW failed for \\.\C:: Access is denied. (Win32 error 5) (run lsplus from an elevated prompt for the fast path)
+```
+
+The MFT engine is not available in these cases:
+
+- The process is not elevated.
+- The volume is not NTFS (FAT, exFAT, ReFS).
+- The path is on a network share or a mapped network drive.
+- The USN journal cannot be read.
+
+Use `--require-mft` to make each of these cases an error (exit code 2).
+
+The MFT enumeration does not give the size or the timestamps. lsplus gets them only when the output (`-l`, `--json`, `--csv`), the sort (`--sort size|mtime`) or a filter (`--size`, `--newer`, `--older`) needs them. It gets them only for the entries that pass the name and type filters, in parallel, with `OpenFileById`.
+
+## Cache
+
+`--cache` saves the index to `%LOCALAPPDATA%\lsplus\<volume-serial>.idx`, together with the USN journal ID and the next USN.
+
+On the next run with `--cache`, lsplus reads the journal from the saved USN and applies the changes (create, delete, rename, move). It does a full rescan in these cases:
+
+- There is no cache file, or the file is damaged.
+- The journal ID changed (the journal was deleted and created again).
+- The saved USN is no longer in the journal.
+- The journal is not active. In this case, lsplus writes no cache.
+
+To limit disk writes, lsplus writes the cache file again only after a full rescan, or after 20,000 or more journal records. Between these writes, each run reads the same journal records again, which takes some milliseconds.
+
+`--stats` shows the time to load the cache and to apply the journal.
+
+## Options
+
+| Option                          | Meaning                                                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `-g`, `--glob`                  | Read `PATTERN` as a glob (`*.rs`)                                                                 |
+| `-e`, `--regex`                 | Read `PATTERN` as a regular expression                                                            |
+| `-i`, `--ignore-case`           | Ignore case. The default is smart case: case is ignored unless `PATTERN` has an upper-case letter |
+| `-p`, `--full-path`             | Match on the full path, not on the name                                                           |
+| `-r`, `--recursive`             | Search all subdirectories                                                                         |
+| `--max-depth N`                 | Maximum depth below `PATH` (1 = direct children). Implies `-r`                                    |
+| `-t f\|d\|l`                    | Type: file, directory, reparse point (symbolic link, junction). Repeat it or use commas           |
+| `--ext rs,toml`                 | Extensions. Case is ignored; a leading dot is optional                                            |
+| `--size +10M` / `--size=-1G`    | At least / at most this size. Units B, K, M, G, T (powers of 1024). Only files match              |
+| `--newer 7d`                    | Changed after this time: `30s`, `15m`, `12h`, `7d`, `2w`, or a local date `YYYY-MM-DD`            |
+| `--older 2026-01-01`            | Changed before this time (same values as `--newer`)                                               |
+| `-a`, `--all`                   | Include hidden and system entries, and enter hidden and system directories                        |
+| `-l`, `--long`                  | Attributes, size, local last-write time, path                                                     |
+| `-1`                            | One entry per line (this is also the default)                                                     |
+| `--json`                        | NDJSON: one object per line (`path`, `name`, `type`, `attributes`, `size`, `mtime` in UTC)        |
+| `--csv`                         | CSV with the header `path,type,size,mtime,attributes`                                             |
+| `-0`, `--print0`                | Separate paths with NUL                                                                           |
+| `--color auto\|always\|never`   | Colors for directories, links and executables. `auto` respects `NO_COLOR`                         |
+| `-H`, `--human-readable`        | Sizes such as `1.5K`, `20M`                                                                       |
+| `--sort name\|size\|mtime\|ext` | Sort ascending. Without `--sort`, results stream in enumeration order                             |
+| `--reverse`                     | Reverse the order                                                                                 |
+| `--limit N`                     | At most N results                                                                                 |
+| `--count`                       | Print only the number of matches                                                                  |
+| `--stats`                       | Engine, entries scanned, matches, time per phase and peak memory, on stderr                       |
+| `--require-mft`                 | Fail when the MFT engine is not available                                                         |
+| `--cache`                       | Use the on-disk index (see [Cache](#cache))                                                       |
+
+Notes:
+
+- To give a negative size, write `--size=-1G` or `--size -1G`.
+- A size filter does not match directories. A time filter matches files and directories.
+- Without `-a`, lsplus does not show hidden or system entries, and it does not enter hidden or system directories. A hidden `PATH` is still listed.
+
+## Tests
+
+Run the normal tests:
+
+```powershell
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+These tests do not need elevation. They cover:
+
+- USN record parsing from byte fixtures (V2 and V3, 128-bit file IDs, damaged records).
+- Path reconstruction: orphans, cycles, deep trees, sequence numbers, journal updates.
+- All filters and output formats.
+- The directory walk against a temporary directory: long paths, invalid UTF-16 names, hidden entries.
+- The binary: exit codes and a closed pipe.
+
+The MFT tests need an elevated prompt. They are marked `#[ignore]`. To run them:
+
+1. Open a terminal with Run as administrator.
+2. Make sure that `%TEMP%` is on an NTFS volume.
+3. Run the command below. Each test reads the full volume of `%TEMP%`, so the run takes some minutes on a large volume.
+
+```powershell
+cargo test --test mft -- --ignored --test-threads=1
+```
+
+These tests compare the MFT engine with the directory walk on the same tree, compare sizes and times, count the entries of the volume, and find a file that changes during the scan. They also check that `--cache` follows the USN journal: create, rename, delete, and hard link removal, also with a parent path longer than MAX_PATH. The cache test uses a temporary `LOCALAPPDATA`, so it does not change your real cache.
+
+## Benchmarks
+
+### Match speed
+
+```powershell
+cargo bench --bench match_speed
+```
+
+The benchmark matches 2 million synthetic names on one thread. Results on the development machine:
+
+| Case                      | Time for 2 M names |
+| ------------------------- | ------------------ |
+| All entries (no pattern)  | 13 ms              |
+| Substring, case-sensitive | 41 ms              |
+| Substring, smart case     | 47 ms              |
+| Extension filter          | 36 ms              |
+| Regex                     | 69 ms              |
+| Glob                      | 235 ms             |
+
+The real search runs this step in parallel on all cores.
+
+### Compare with `dir /s /b` and `fd`
+
+Use [hyperfine](https://github.com/sharkdp/hyperfine) or `Measure-Command`. Send the output to `NUL`, so that the terminal does not set the speed.
+
+1. Open an elevated PowerShell.
+2. Build the release binary with `cargo build --release`.
+3. Run each tool on the same volume, with hidden and system entries included:
+
+```powershell
+hyperfine --warmup 1 --runs 5 `
+  'cmd /c "dir /s /b /a C:\ > NUL"' `
+  'fd --unrestricted . C:\ > NUL' `
+  'target\release\lsplus.exe -r -a C:\ > NUL' `
+  'target\release\lsplus.exe -r -a --cache C:\ > NUL'
+```
+
+4. For a search with a pattern, compare `fd --unrestricted invoice C:\` with `lsplus -r -a C:\ invoice`.
+5. For a cold run, empty the file cache first. Restart the computer, or use Sysinternals RAMMap (Empty > Empty Standby List).
+6. Add `--stats` to see the time of each phase of lsplus.
+
+Results on the development machine (volume `D:`, 5.7 million entries, MFT of 6.2 GB):
+
+| Run                                    | Time    |
+| -------------------------------------- | ------- |
+| Full MFT enumeration, cold             | 24-32 s |
+| Full MFT enumeration, warm             | 17 s    |
+| `--cache`, warm, count of a pattern    | 1.2 s   |
+| Name match of 5.7 M entries (parallel) | 0.2 s   |
+
+On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets its speed. A test with 2 to 16 threads on separate volume handles gave no gain. For a volume with 1 to 2 million entries, expect about one third of these times.
+
+## Known limits
+
+- **Hard links**: the enumeration gives one name for each MFT record. A file with more than one hard link shows one of its names only.
+- **Elevation**: the MFT engine needs administrator rights. Without them, lsplus uses the directory walk.
+- **Cold start on a large volume**: the first enumeration reads the full MFT. On a disk with a large MFT, this takes seconds or more. Use `--cache` for repeated searches.
+- **Order**: without `--sort`, the MFT engine prints in MFT order. The directory walk prints the entries of `PATH` first, and the order below it changes from run to run.
+- **Orphans**: an entry whose parent is not in the index shows under `<volume>\<orphan>\`. It appears only when `PATH` is the volume root.
+- **Case folding**: smart case with an ASCII pattern uses ASCII case folding. A pattern with non-ASCII letters uses Unicode case folding.
+- **Times**: `-l` shows the local time. `--json` and `--csv` show UTC. `--newer` and `--older` read a date as local midnight.
+- **Unreadable directories**: the directory walk skips a directory that it cannot read (for example, access denied) and prints one stderr line with the path and the Win32 error code.
+- **Metadata errors**: when lsplus cannot open a file by ID (deleted, access denied), its size and time are unknown. It fails a size or time filter, and `-l` shows `?`.
+- **Cache location**: `%LOCALAPPDATA%` can be on the volume that lsplus scans. The cache file is the only file that lsplus writes, and only with `--cache`.
+- **Single argument**: an existing directory name is read as `PATH`, not as `PATTERN`.
+
+## Design decisions
+
+- **All `unsafe` in `ntfs/`**: the crate root has `#![deny(unsafe_code)]`; only the `ntfs` module allows it. Each `unsafe` block has a `// SAFETY:` comment, and clippy checks this (`undocumented_unsafe_blocks`). Each HANDLE has an RAII wrapper (`OwnedHandle`, `FindHandle`).
+- **Library plus binary**: `src/lib.rs` and `src/app.rs` hold the logic, so that the integration tests and the benchmark can drive each engine directly. `main.rs` only parses the CLI and maps the exit code.
+- **Compact index**: one UTF-8 name arena, and parallel vectors for the file reference number, parent, attributes and flags. The map from MFT record number to entry is a dense vector. It becomes a hash map when the record numbers are sparse.
+- **Parent checks**: a parent must exist, be a directory, and have the same sequence number as in the child's parent reference. Otherwise the entry is an orphan. Path and scope resolution are iterative, with cycle detection, so no input can cause a stack overflow or a loop.
+- **Lazy paths**: lsplus builds a path only for an entry that passes the name and type filters. Directory paths are memoized.
+- **Hidden subtrees**: without `-a`, both engines skip the inside of hidden and system directories. This keeps the results of the two engines the same.
+- **Metadata trait**: `MetadataSource` hides how size and time are read. The current source is `OpenFileById` plus `GetFileInformationByHandle` (one call returns the size, the time and the attributes). A `$MFT` parser can replace it later.
+- **Non-recursive listing uses the walk**: one directory is faster to read with `FindFirstFileExW` than a full volume enumeration.
+- **Cache writes**: lsplus writes the cache after a full rescan or after 20,000 journal records, not on each run, because a rewrite of a large index costs more than a short journal replay.
+- **Fast caseless match**: an ASCII pattern uses `memchr2` on the first byte plus an ASCII case-insensitive compare. This is 3 times faster than a case-insensitive regex on short names.
+- **Pinned versions**: `windows` is pinned to 0.58.0, and the other crates to exact versions. No crate is added beyond the requested list, except `criterion` as a dev-dependency for the benchmark.
+
+## Remaining risks
+
+- **Undocumented behavior**: `FSCTL_ENUM_USN_DATA` with `MFT_ENUM_DATA_V0` returns V2 records on NTFS. If a future Windows version returns V3 records with 128-bit IDs on NTFS, lsplus skips IDs that do not fit in 64 bits.
+- **Journal edge cases**: lsplus applies journal records in order and treats them as idempotent. A hard link change record does not tell which names remain, so lsplus reads one current name of the file from the file system. If it cannot read that name, it does a full rescan.
+- **Races**: the enumeration has no USN limit, so a file that changes during the scan is still listed. Its name or parent can be stale in that run. The next `--cache` run applies these changes from the journal.
+- **`OpenFileById` hint handle**: lsplus opens the volume root directory as the hint handle. On an unusual mount setup, this open can fail. Then the MFT engine fails and lsplus uses the walk.
+- **Memory**: the index uses about 60 bytes for each entry, plus the cache file bytes during a load. A volume with 10 million entries needs about 1 GB.
+
+## TODO
+
+- Add a `MetadataSource` that parses `$MFT` records (`$STANDARD_INFORMATION`, `$DATA`), so that `-l`, `--json` and size or time filters do not open each file.
+- Show all names of a hard-linked file (needs the `$FILE_NAME` attributes from a `$MFT` parser).
+- Measure the cold enumeration on an SSD volume with 1 to 2 million entries, and add the numbers to [Benchmarks](#benchmarks).
