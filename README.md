@@ -100,6 +100,10 @@ lsplus -r --cache C:\ report
 
 A closed pipe (`lsplus -r C:\ | head`) stops the output without an error message.
 
+When stdout is a terminal, lsplus ends with one line on stderr that gives the number of matches and the time, for example `lsplus: 14 matches in 1.23s`. When the output goes to a pipe or a file, it does not print this line. `--stats` gives the time of each phase.
+
+When `PATH` is a bare drive such as `C:`, lsplus lists the current directory of that drive and prints absolute paths (`C:\Program Files\...`).
+
 ## Engines and elevation
 
 lsplus has two engines.

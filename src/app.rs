@@ -227,6 +227,12 @@ pub fn run<W: Write>(cli: &Cli, engine: EngineChoice, out: W, stdout_is_terminal
     let matches = sink.finish()?;
     stats.phase("output", t);
     stats.report(matches);
+    // Interactive runs end with the match count and the time. Redirected or piped output
+    // stays clean, and `--stats` already shows the total.
+    if stdout_is_terminal && !opts.stats {
+        let noun = if matches == 1 { "match" } else { "matches" };
+        eprintln!("lsplus: {matches} {noun} in {:.2?}", stats.start.elapsed());
+    }
     Ok(matches)
 }
 
