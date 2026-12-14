@@ -176,11 +176,16 @@ impl Stats {
 
 /// Runs one search and writes the results to `out`. Returns the number of matches.
 pub fn run<W: Write>(cli: &Cli, engine: EngineChoice, out: W, stdout_is_terminal: bool) -> anyhow::Result<u64> {
-    let opts = resolve(cli, stdout_is_terminal)?;
+    let mut opts = resolve(cli, stdout_is_terminal)?;
     let mut stats = Stats::new(opts.stats);
     let abs = std::fs::canonicalize(&opts.path).with_context(|| format!("cannot access {}", opts.path.display()))?;
     if !abs.is_dir() {
         bail!("{} is not a directory", opts.path.display());
+    }
+    // A bare drive (`C:`) means the current directory of that drive. Show absolute paths
+    // (`C:\Windows\...`), not drive-relative ones (`C:Windows\...`).
+    if is_bare_drive(&opts.display_base) {
+        opts.display_base = strip_verbatim(&abs.to_string_lossy()).to_string();
     }
 
     let printer = Printer::new(out, opts.format, opts.color, opts.human);
@@ -223,6 +228,11 @@ pub fn run<W: Write>(cli: &Cli, engine: EngineChoice, out: W, stdout_is_terminal
     stats.phase("output", t);
     stats.report(matches);
     Ok(matches)
+}
+
+/// `true` for a drive letter and a colon only, such as `C:` or `d:`.
+fn is_bare_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
 }
 
 fn fallback_reason(e: &anyhow::Error) -> String {

@@ -13,6 +13,9 @@ use lsplus::cli::Cli;
 
 const WALK: EngineChoice = EngineChoice::Walk;
 
+/// Tests that change the current directory hold this lock, because the directory is process-wide.
+static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn tree() -> TempTree {
     let t = TempTree::new("walk");
     t.file("README.md", 10);
@@ -176,8 +179,25 @@ fn display_path_keeps_typed_base() {
 }
 
 #[test]
+fn bare_drive_shows_absolute_paths() {
+    let t = tree();
+    let _guard = CWD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(t.path()).unwrap();
+    let drive: String = t.arg().chars().take(2).collect();
+    let cli = Cli::try_parse_from(["lsplus", drive.as_str(), "README"]).unwrap();
+    let mut out = Vec::new();
+    let result = app::run(&cli, WALK, &mut out, false);
+    std::env::set_current_dir(cwd).unwrap();
+    assert_eq!(result.unwrap(), 1);
+    let line = String::from_utf8(out).unwrap();
+    assert_eq!(line.trim_end(), format!(r"{}\README.md", t.arg()), "C: lists its current directory, with absolute paths");
+}
+
+#[test]
 fn single_argument_is_pattern_when_not_a_directory() {
     let t = tree();
+    let _guard = CWD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cwd = std::env::current_dir().unwrap();
     let cli = Cli::try_parse_from(["lsplus", "Cargo.toml"]).unwrap();
     let mut out = Vec::new();
