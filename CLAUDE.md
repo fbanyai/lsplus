@@ -38,8 +38,9 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 
 | Doc                                              | When to read                                                        |
 | ------------------------------------------------ | ------------------------------------------------------------------- |
-| [README.md](README.md)                           | User-facing behavior, options, limits, design decisions, benchmarks |
+| [README.md](README.md)                           | User-facing behavior, options, limits, benchmarks |
 | [docs/claude-history.md](docs/claude-history.md) | Past sessions, open TODOs, known bugs                               |
+| [docs/design.md](docs/design.md) | Design decisions and remaining risks, before changing engines, index, cache or output |
 
 ## Session Notes
 
