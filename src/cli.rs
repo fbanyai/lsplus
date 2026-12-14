@@ -33,7 +33,7 @@ pub struct Cli {
     #[arg(value_name = "PATTERN")]
     pub pattern: Option<String>,
 
-    /// Read PATTERN as a glob (for example *.rs)
+    /// Read PATTERN as a glob (for example *.rs). A PATTERN with * or ? is a glob without this flag
     #[arg(short = 'g', long, conflicts_with = "regex")]
     pub glob: bool,
 

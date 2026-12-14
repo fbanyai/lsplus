@@ -80,6 +80,18 @@ fn glob_regex_and_full_path() {
 }
 
 #[test]
+fn wildcards_switch_to_glob_without_flag() {
+    let t = tree();
+    let base = t.arg();
+    let auto = lines(&run(WALK, &["-r", &base, "*.rs"]).1, &base);
+    assert_eq!(auto, [r"src\deep\inner\leaf.rs", r"src\lib.rs", r"src\main.rs"]);
+    assert_eq!(lines(&run(WALK, &[&base, "READM?.md"]).1, &base), ["README.md"]);
+    assert_eq!(run(WALK, &["-r", "-e", &base, "m.*n"]).0, 1, "-e keeps regex mode");
+    t.file("file[1].txt", 1);
+    assert_eq!(lines(&run(WALK, &[&base, "[1]"]).1, &base), ["file[1].txt"], "brackets stay a substring");
+}
+
+#[test]
 fn type_and_extension_filters() {
     let t = tree();
     let base = t.arg();

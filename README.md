@@ -41,7 +41,7 @@ lsplus [OPTIONS] [PATH] [PATTERN]
 ```
 
 - `PATH` is the directory to list or search. The default is the current directory. The results stay in this subtree, also when lsplus reads the full volume.
-- `PATTERN` is a substring of the name by default, with smart case.
+- `PATTERN` is a substring of the name by default, with smart case. A pattern with `*` or `?` is a glob (`lsplus ls*.exe`), because Windows names cannot contain these characters. In such a pattern, only `*` and `?` are wildcards: `[`, `]`, `{` and `}` match themselves, because they are valid in names. For character classes or `{a,b}`, use `-g`. For a regex, use `-e`.
 - With one argument, an existing directory is the `PATH`. Any other value is the `PATTERN`. To search a pattern that is also a directory name, give both: `lsplus . src`.
 
 ### Examples
@@ -145,7 +145,7 @@ To limit disk writes, lsplus writes the cache file again only after a full resca
 
 | Option                          | Meaning                                                                                           |
 | ------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `-g`, `--glob`                  | Read `PATTERN` as a glob (`*.rs`)                                                                 |
+| `-g`, `--glob` | Read `PATTERN` as a glob (`*.rs`). Not necessary when `PATTERN` has `*` or `?` |
 | `-e`, `--regex`                 | Read `PATTERN` as a regular expression                                                            |
 | `-i`, `--ignore-case`           | Ignore case. The default is smart case: case is ignored unless `PATTERN` has an upper-case letter |
 | `-p`, `--full-path`             | Match on the full path, not on the name                                                           |
@@ -284,6 +284,7 @@ On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets it
 - **Metadata trait**: `MetadataSource` hides how size and time are read. The current source is `OpenFileById` plus `GetFileInformationByHandle` (one call returns the size, the time and the attributes). A `$MFT` parser can replace it later.
 - **Non-recursive listing uses the walk**: one directory is faster to read with `FindFirstFileExW` than a full volume enumeration.
 - **Cache writes**: lsplus writes the cache after a full rescan or after 20,000 journal records, not on each run, because a rewrite of a large index costs more than a short journal replay.
+- **Glob detection**: a pattern with `*` or `?` is a glob without `-g`. These characters are not valid in Windows names, so a substring with them can never match. `[` and `{` alone do not switch the mode, and in an auto glob they match themselves, because they are valid in names (for example GUID folders).
 - **Fast caseless match**: an ASCII pattern uses `memchr2` on the first byte plus an ASCII case-insensitive compare. This is 3 times faster than a case-insensitive regex on short names.
 - **Pinned versions**: `windows` is pinned to 0.58.0, and the other crates to exact versions. No crate is added beyond the requested list, except `criterion` as a dev-dependency for the benchmark.
 

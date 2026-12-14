@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::cache::{self, CacheOutcome};
 use crate::cli::{Cli, ColorChoice};
-use crate::filter::{ignore_case_for, now_filetime, parse_exts, parse_time, Filter, Matcher, PatternKind};
+use crate::filter::{auto_glob, ignore_case_for, looks_like_glob, now_filetime, parse_exts, parse_time, Filter, Matcher, PatternKind};
 use crate::index::{record_number, Index, PathResolver, Scope, ScopeFilter, ROOT_RECORD};
 use crate::ntfs::error::ERROR_ACCESS_DENIED;
 use crate::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSource};
@@ -68,15 +68,16 @@ fn resolve(cli: &Cli, stdout_is_terminal: bool) -> anyhow::Result<Options> {
     let display_base = path_arg.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let path = path_arg.map_or_else(|| PathBuf::from("."), PathBuf::from);
 
-    let kind = if cli.glob {
-        PatternKind::Glob
-    } else if cli.regex {
+    let kind = if cli.regex {
         PatternKind::Regex
+    } else if cli.glob || pattern.as_deref().is_some_and(looks_like_glob) {
+        PatternKind::Glob
     } else {
         PatternKind::Substring
     };
     let ignore_case = ignore_case_for(pattern.as_deref(), cli.ignore_case);
-    let matcher = Matcher::new(pattern.as_deref(), kind, ignore_case)?;
+    let auto = (kind == PatternKind::Glob && !cli.glob).then(|| pattern.as_deref().map(auto_glob)).flatten();
+    let matcher = Matcher::new(auto.as_deref().or(pattern.as_deref()), kind, ignore_case)?;
     let recursive = cli.recursive || cli.max_depth.is_some();
     let now = now_filetime();
     let filter = Filter {

@@ -105,6 +105,31 @@ fn contains_ascii_caseless(hay: &[u8], needle: &[u8]) -> bool {
         .any(|i| hay[i + 1..i + needle.len()].eq_ignore_ascii_case(rest))
 }
 
+/// `true` when a pattern has `*` or `?`. Windows names cannot contain these characters,
+/// so such a substring can never match: lsplus reads it as a glob. `[` alone does not count,
+/// because it is valid in names.
+pub fn looks_like_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?'])
+}
+
+/// Makes an auto-detected glob: only `*` and `?` stay wildcards. `[`, `]`, `{` and `}` are
+/// valid in Windows names (for example GUID folders), so they match themselves.
+/// Character classes and `{a,b}` need `-g`.
+pub fn auto_glob(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    for c in pattern.chars() {
+        match c {
+            '[' | ']' | '{' | '}' => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Smart case: ignore case unless the pattern has an upper-case letter. `force` always ignores case.
 pub fn ignore_case_for(pattern: Option<&str>, force: bool) -> bool {
     force || !pattern.is_some_and(|p| p.chars().any(char::is_uppercase))
@@ -378,6 +403,29 @@ mod tests {
         let q = m("file?.txt", PatternKind::Glob);
         assert!(q.is_match("file1.txt"));
         assert!(!q.is_match("file10.txt"));
+    }
+
+    #[test]
+    fn glob_is_detected_by_wildcards_only() {
+        assert!(looks_like_glob("ls*.exe"));
+        assert!(looks_like_glob("file?.txt"));
+        assert!(!looks_like_glob("file[1].txt"), "brackets are valid in names");
+        assert!(!looks_like_glob("readme"));
+    }
+
+    #[test]
+    fn auto_glob_keeps_brackets_and_braces_literal() {
+        let g = |p: &str| Matcher::new(Some(&auto_glob(p)), PatternKind::Glob, ignore_case_for(Some(p), false)).unwrap();
+        assert!(g("{6F2B-AA}*").is_match("{6F2B-AA}.dat"));
+        assert!(g("file{1}*").is_match("file{1}x.txt"));
+        assert!(!g("file{1}*").is_match("file1x.txt"));
+        assert!(g("{6F2B*").is_match("{6F2B.txt"), "an unclosed brace is literal");
+        assert!(g("a[1]*").is_match("a[1]b.txt"));
+        assert!(!g("a[1]*").is_match("a1b.txt"));
+        assert!(g("a[*").is_match("a[x"), "an unclosed bracket is literal");
+        assert!(g("x]*").is_match("x]y"));
+        assert!(g("ls*.exe").is_match("lsplus.exe"));
+        assert!(g("READM?.md").is_match("README.md"));
     }
 
     #[test]
