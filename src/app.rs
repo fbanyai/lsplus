@@ -1,0 +1,375 @@
+//! Drives one run: resolves the options, picks the engine, and feeds the sink.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context};
+use rayon::prelude::*;
+
+use crate::cache::{self, CacheOutcome};
+use crate::cli::{Cli, ColorChoice};
+use crate::filter::{ignore_case_for, now_filetime, parse_exts, parse_time, Filter, Matcher, PatternKind};
+use crate::index::{record_number, Index, PathResolver, Scope, ScopeFilter, ROOT_RECORD};
+use crate::ntfs::error::ERROR_ACCESS_DENIED;
+use crate::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSource};
+use crate::ntfs::sys;
+use crate::ntfs::volume::{self, strip_verbatim, Volume};
+use crate::ntfs::NtfsError;
+use crate::output::{join_display, Format, Item, Printer, Sink, SortKey};
+use crate::walk;
+
+/// Which engine to use. `Auto` is the CLI behavior; tests force one engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineChoice {
+    Auto,
+    Walk,
+    Mft,
+}
+
+/// Number of entries whose metadata is fetched in one parallel batch.
+const META_BATCH: usize = 2_048;
+
+struct Options {
+    path: PathBuf,
+    display_base: String,
+    filter: Filter,
+    format: Format,
+    color: bool,
+    human: bool,
+    sort: Option<SortKey>,
+    reverse: bool,
+    limit: Option<u64>,
+    count: bool,
+    stats: bool,
+    require_mft: bool,
+    cache: bool,
+}
+
+impl Options {
+    /// `true` when the output or a filter needs size or time.
+    fn needs_meta(&self) -> bool {
+        self.filter.needs_meta()
+            || (!self.count && self.format.needs_meta())
+            || (!self.count && self.sort.is_some_and(SortKey::needs_meta))
+    }
+}
+
+fn resolve(cli: &Cli, stdout_is_terminal: bool) -> anyhow::Result<Options> {
+    let (path_arg, pattern) = match (&cli.path, &cli.pattern) {
+        (Some(p), Some(pat)) => (Some(p.clone()), Some(pat.clone())),
+        (Some(p), None) if Path::new(p).is_dir() => (Some(p.clone()), None),
+        (Some(p), None) => {
+            let pat = p.to_str().ok_or_else(|| anyhow!("PATTERN is not valid Unicode: {}", p.to_string_lossy()))?;
+            (None, Some(pat.to_string()))
+        }
+        (None, _) => (None, None),
+    };
+    let display_base = path_arg.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let path = path_arg.map_or_else(|| PathBuf::from("."), PathBuf::from);
+
+    let kind = if cli.glob {
+        PatternKind::Glob
+    } else if cli.regex {
+        PatternKind::Regex
+    } else {
+        PatternKind::Substring
+    };
+    let ignore_case = ignore_case_for(pattern.as_deref(), cli.ignore_case);
+    let matcher = Matcher::new(pattern.as_deref(), kind, ignore_case)?;
+    let recursive = cli.recursive || cli.max_depth.is_some();
+    let now = now_filetime();
+    let filter = Filter {
+        matcher,
+        full_path: cli.full_path,
+        types: cli.types.clone(),
+        exts: parse_exts(&cli.ext),
+        size: cli.size,
+        newer: cli.newer.as_deref().map(|t| parse_time(t, now)).transpose()?,
+        older: cli.older.as_deref().map(|t| parse_time(t, now)).transpose()?,
+        include_hidden: cli.all,
+        max_depth: cli.max_depth.unwrap_or(if recursive { u32::MAX } else { 1 }),
+    };
+
+    let format = if cli.long {
+        Format::Long
+    } else if cli.json {
+        Format::Json
+    } else if cli.csv {
+        Format::Csv
+    } else if cli.print0 {
+        Format::Null
+    } else {
+        Format::Plain
+    };
+    let colored_format = matches!(format, Format::Plain | Format::Long);
+    let color = match cli.color {
+        ColorChoice::Never => false,
+        ColorChoice::Always => {
+            if stdout_is_terminal {
+                sys::enable_vt_mode();
+            }
+            colored_format
+        }
+        ColorChoice::Auto => {
+            colored_format && stdout_is_terminal && std::env::var_os("NO_COLOR").is_none() && sys::enable_vt_mode()
+        }
+    };
+
+    Ok(Options {
+        path,
+        display_base,
+        filter,
+        format,
+        color,
+        human: cli.human,
+        sort: cli.sort,
+        reverse: cli.reverse,
+        limit: cli.limit,
+        count: cli.count,
+        stats: cli.stats,
+        require_mft: cli.require_mft,
+        cache: cli.cache,
+    })
+}
+
+/// Counters and timings for `--stats`.
+struct Stats {
+    enabled: bool,
+    start: Instant,
+    engine: String,
+    scanned: u64,
+    phases: Vec<(&'static str, Duration)>,
+    notes: Vec<String>,
+}
+
+impl Stats {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, start: Instant::now(), engine: String::new(), scanned: 0, phases: Vec::new(), notes: Vec::new() }
+    }
+
+    fn phase(&mut self, name: &'static str, since: Instant) -> Instant {
+        let now = Instant::now();
+        self.phases.push((name, now - since));
+        now
+    }
+
+    fn report(&self, matches: u64) {
+        if !self.enabled {
+            return;
+        }
+        let phases: Vec<String> = self.phases.iter().map(|(n, d)| format!("{n} {d:.1?}")).collect();
+        eprintln!("lsplus: engine:      {}", self.engine);
+        eprintln!("lsplus: scanned:     {} entries", self.scanned);
+        eprintln!("lsplus: matches:     {matches}");
+        eprintln!("lsplus: time:        {}, total {:.1?}", phases.join(", "), self.start.elapsed());
+        match sys::peak_memory() {
+            Some(b) => eprintln!("lsplus: peak memory: {:.1} MiB", b as f64 / (1024.0 * 1024.0)),
+            None => eprintln!("lsplus: peak memory: unknown"),
+        }
+        for note in &self.notes {
+            eprintln!("lsplus: note:        {note}");
+        }
+    }
+}
+
+/// Runs one search and writes the results to `out`. Returns the number of matches.
+pub fn run<W: Write>(cli: &Cli, engine: EngineChoice, out: W, stdout_is_terminal: bool) -> anyhow::Result<u64> {
+    let opts = resolve(cli, stdout_is_terminal)?;
+    let mut stats = Stats::new(opts.stats);
+    let abs = std::fs::canonicalize(&opts.path).with_context(|| format!("cannot access {}", opts.path.display()))?;
+    if !abs.is_dir() {
+        bail!("{} is not a directory", opts.path.display());
+    }
+
+    let printer = Printer::new(out, opts.format, opts.color, opts.human);
+    let mut sink = Sink::new(printer, opts.sort, opts.reverse, opts.limit, opts.count);
+
+    let want_mft = match engine {
+        EngineChoice::Walk => false,
+        EngineChoice::Mft => true,
+        EngineChoice::Auto => opts.filter.max_depth > 1 || opts.require_mft || opts.cache,
+    };
+    let mut use_walk = !want_mft;
+    if want_mft {
+        let t = Instant::now();
+        match prepare_mft(&abs, &opts, &mut stats) {
+            Ok(prepared) => {
+                let t = stats.phase("index", t);
+                search_mft(&prepared, &opts, &mut sink, &mut stats)?;
+                stats.phase("search", t);
+            }
+            Err(e) if engine == EngineChoice::Auto && !opts.require_mft => {
+                eprintln!("lsplus: using the directory walk, not the MFT: {}", fallback_reason(&e));
+                use_walk = true;
+            }
+            Err(e) => return Err(e.context(format!("cannot read the MFT for {}", abs.display()))),
+        }
+    }
+    if use_walk {
+        let t = Instant::now();
+        let outcome = walk::walk(&abs, &opts.display_base, &opts.filter, &mut sink)?;
+        stats.phase("walk", t);
+        stats.engine = format!("directory walk ({})", strip_verbatim(&abs.to_string_lossy()));
+        stats.scanned = outcome.scanned;
+        for err in &outcome.unreadable {
+            eprintln!("lsplus: skipped a directory: {err}");
+        }
+    }
+
+    let t = Instant::now();
+    let matches = sink.finish()?;
+    stats.phase("output", t);
+    stats.report(matches);
+    Ok(matches)
+}
+
+fn fallback_reason(e: &anyhow::Error) -> String {
+    let denied = e
+        .chain()
+        .any(|c| c.downcast_ref::<NtfsError>().and_then(NtfsError::win32_code) == Some(ERROR_ACCESS_DENIED));
+    if denied {
+        format!("{e:#} (run lsplus from an elevated prompt for the fast path)")
+    } else {
+        format!("{e:#}")
+    }
+}
+
+struct Prepared {
+    index: Index,
+    scope: Scope,
+    meta: Option<OpenByIdSource>,
+    root: String,
+}
+
+fn prepare_mft(abs: &Path, opts: &Options, stats: &mut Stats) -> anyhow::Result<Prepared> {
+    let info = volume::locate(abs)?;
+    let vol = Volume::open(info)?;
+    let index = if opts.cache {
+        let (index, outcome, times) = cache::load_or_build(&vol)?;
+        stats.notes.push(match outcome {
+            CacheOutcome::Loaded { applied, saved } => format!(
+                "cache: loaded in {:.1?}, {applied} journal records in {:.1?}{}",
+                times.load,
+                times.journal,
+                if saved { format!(", saved in {:.1?}", times.save) } else { String::new() }
+            ),
+            CacheOutcome::Rebuilt(reason) => format!("cache: full rescan ({reason}), saved in {:.1?}", times.save),
+            CacheOutcome::Disabled => "cache: off, the USN journal is not active".to_string(),
+        });
+        index
+    } else {
+        build_index(&vol)?
+    };
+    let frn = file_id_of_path(abs)?;
+    let scope = if record_number(frn) == ROOT_RECORD {
+        Scope::Root
+    } else {
+        index
+            .scope_for(frn)
+            .ok_or_else(|| anyhow!("{} is not in the volume index", strip_verbatim(&abs.to_string_lossy())))?
+    };
+    let meta = if opts.needs_meta() { Some(OpenByIdSource::new(&vol.info().root)?) } else { None };
+    let root = vol.info().root.clone();
+    stats.engine = format!("mft ({root})");
+    stats.scanned = index.live_count() as u64;
+    Ok(Prepared { index, scope, meta, root })
+}
+
+/// Enumerates the whole volume into a linked index.
+///
+/// `HighUsn` is `i64::MAX`: a cut-off at the journal's next USN would drop every entry that
+/// changes while the scan runs. The cache replays from an earlier USN, which is idempotent.
+pub fn build_index(vol: &Volume) -> anyhow::Result<Index> {
+    let high_usn = i64::MAX;
+    let mut index = Index::with_capacity(vol.info().root.clone(), 1 << 16);
+    let mut push_err = None;
+    vol.enum_records(high_usn, |rec| match index.push_record(rec) {
+        Ok(_) => true,
+        Err(e) => {
+            push_err = Some(e);
+            false
+        }
+    })?;
+    if let Some(e) = push_err {
+        return Err(anyhow!(e).context(format!("cannot index {}", vol.info().root)));
+    }
+    index.link();
+    Ok(index)
+}
+
+fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats: &mut Stats) -> io::Result<()> {
+    let index = &p.index;
+    let filter = &opts.filter;
+    let mut resolver = PathResolver::new(index);
+    let scope_path = match p.scope {
+        Scope::Root => p.root.clone(),
+        Scope::Dir(d) => resolver.dir_path(d).to_string(),
+    };
+    let mut scope = ScopeFilter::new(index, p.scope, filter.include_hidden);
+    let meta_src: Option<&dyn MetadataSource> = p.meta.as_ref().map(|m| m as &dyn MetadataSource);
+    let mut pending: Vec<(Item, u64)> = Vec::new();
+    let mut full = String::new();
+    let mut meta_time = Duration::ZERO;
+
+    // The name checks need no shared state, so they run in parallel. `collect` keeps the order.
+    let candidates: Vec<u32> = (0..index.len() as u32)
+        .into_par_iter()
+        .filter(|&i| {
+            let name = index.name(i);
+            index.is_live(i) && filter.match_attrs(index.attrs(i)) && filter.match_ext(name) && filter.match_name(name)
+        })
+        .collect();
+
+    for i in candidates {
+        if !sink.wants_more() {
+            break;
+        }
+        let attrs = index.attrs(i);
+        match scope.depth(i) {
+            Some(d) if d <= filter.max_depth => {}
+            _ => continue,
+        }
+        if opts.count && !filter.full_path && meta_src.is_none() {
+            sink.push(Item::new(String::new(), attrs, None))?;
+            continue;
+        }
+        resolver.full_path(i, &mut full);
+        if filter.full_path && !filter.matcher.is_match(&full) {
+            continue;
+        }
+        let rel = full.get(scope_path.len()..).unwrap_or("").trim_start_matches('\\');
+        let item = Item::new(join_display(&opts.display_base, rel), attrs, None);
+        match meta_src {
+            Some(src) => {
+                pending.push((item, index.frn(i)));
+                if pending.len() >= META_BATCH {
+                    meta_time += flush_pending(&mut pending, src, filter, sink)?;
+                }
+            }
+            None => sink.push(item)?,
+        }
+    }
+    if let Some(src) = meta_src {
+        meta_time += flush_pending(&mut pending, src, filter, sink)?;
+        stats.phases.push(("metadata", meta_time));
+    }
+    Ok(())
+}
+
+/// Fetches metadata for a batch in parallel, then filters and pushes in order.
+fn flush_pending<W: Write>(pending: &mut Vec<(Item, u64)>, src: &dyn MetadataSource, filter: &Filter, sink: &mut Sink<W>) -> io::Result<Duration> {
+    let t = Instant::now();
+    let metas: Vec<Option<FileMeta>> = pending.par_iter().map(|(_, id)| src.fetch(*id)).collect();
+    let spent = t.elapsed();
+    for ((mut item, _), meta) in pending.drain(..).zip(metas) {
+        if !sink.wants_more() {
+            break;
+        }
+        if filter.match_meta(item.attrs, meta) {
+            item.meta = meta;
+            sink.push(item)?;
+        }
+    }
+    Ok(spent)
+}
