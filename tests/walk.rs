@@ -1,0 +1,218 @@
+//! Integration tests for the fallback engine (directory walk) against a temporary directory.
+
+mod common;
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::windows::ffi::OsStringExt;
+
+use clap::Parser;
+use common::{hide, lines, run, TempTree};
+use lsplus::app::{self, EngineChoice};
+use lsplus::cli::Cli;
+
+const WALK: EngineChoice = EngineChoice::Walk;
+
+fn tree() -> TempTree {
+    let t = TempTree::new("walk");
+    t.file("README.md", 10);
+    t.file("Cargo.toml", 2_000);
+    t.file(r"src\main.rs", 3_000);
+    t.file(r"src\lib.rs", 100);
+    t.file(r"src\deep\inner\leaf.rs", 5);
+    t.file(r"docs\guide.txt", 50);
+    t.dir("empty");
+    t
+}
+
+#[test]
+fn lists_direct_children_only_by_default() {
+    let t = tree();
+    let base = t.arg();
+    let (n, out) = run(WALK, &[&base]);
+    assert_eq!(n, 5);
+    assert_eq!(lines(&out, &base), ["Cargo.toml", "README.md", "docs", "empty", "src"]);
+}
+
+#[test]
+fn recursive_lists_everything() {
+    let t = tree();
+    let base = t.arg();
+    let (n, out) = run(WALK, &["-r", &base]);
+    assert_eq!(n, 11);
+    assert!(lines(&out, &base).contains(&r"src\deep\inner\leaf.rs".to_string()));
+}
+
+#[test]
+fn max_depth_limits_and_implies_recursion() {
+    let t = tree();
+    let base = t.arg();
+    let (_, out) = run(WALK, &["--max-depth", "2", &base]);
+    let l = lines(&out, &base);
+    assert!(l.contains(&r"src\main.rs".to_string()));
+    assert!(l.contains(&r"src\deep".to_string()));
+    assert!(!l.contains(&r"src\deep\inner".to_string()));
+    let (n, _) = run(WALK, &["--max-depth", "0", &base]);
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn substring_pattern_uses_smart_case() {
+    let t = tree();
+    let base = t.arg();
+    assert_eq!(lines(&run(WALK, &["-r", &base, "readme"]).1, &base), ["README.md"]);
+    assert_eq!(run(WALK, &["-r", &base, "Readme"]).0, 0);
+    assert_eq!(run(WALK, &["-r", "-i", &base, "Readme"]).0, 1);
+}
+
+#[test]
+fn glob_regex_and_full_path() {
+    let t = tree();
+    let base = t.arg();
+    let globbed = lines(&run(WALK, &["-r", "-g", &base, "*.rs"]).1, &base);
+    assert_eq!(globbed, [r"src\deep\inner\leaf.rs", r"src\lib.rs", r"src\main.rs"]);
+    let re = lines(&run(WALK, &["-r", "-e", &base, r"^(main|lib)\.rs$"]).1, &base);
+    assert_eq!(re, [r"src\lib.rs", r"src\main.rs"]);
+    let full = lines(&run(WALK, &["-r", "-p", "-g", &base, r"**\deep\**\*.rs"]).1, &base);
+    assert_eq!(full, [r"src\deep\inner\leaf.rs"]);
+    assert_eq!(run(WALK, &["-r", &base, "deep"]).0, 1, "without -p only the name matches");
+    assert_eq!(run(WALK, &["-r", "-p", &base, "deep"]).0, 3);
+}
+
+#[test]
+fn type_and_extension_filters() {
+    let t = tree();
+    let base = t.arg();
+    let dirs = lines(&run(WALK, &["-r", "-t", "d", &base]).1, &base);
+    assert_eq!(dirs, ["docs", "empty", "src", r"src\deep", r"src\deep\inner"]);
+    let exts = lines(&run(WALK, &["-r", "--ext", "md,TOML", &base]).1, &base);
+    assert_eq!(exts, ["Cargo.toml", "README.md"]);
+    assert_eq!(run(WALK, &["-r", "-t", "l", &base]).0, 0);
+}
+
+#[test]
+fn size_filter() {
+    let t = tree();
+    let base = t.arg();
+    let big = lines(&run(WALK, &["-r", "--size", "+1K", &base]).1, &base);
+    assert_eq!(big, ["Cargo.toml", r"src\main.rs"]);
+    let small = lines(&run(WALK, &["-r", "--size=-10", &base]).1, &base);
+    assert_eq!(small, ["README.md", r"src\deep\inner\leaf.rs"]);
+}
+
+#[test]
+fn time_filters() {
+    let t = tree();
+    let base = t.arg();
+    assert_eq!(run(WALK, &["-r", "--newer", "1h", "-t", "f", &base]).0, 6);
+    assert_eq!(run(WALK, &["-r", "--older", "1h", &base]).0, 0);
+    assert_eq!(run(WALK, &["-r", "--older", "2999-01-01", "-t", "f", &base]).0, 6);
+}
+
+#[test]
+fn hidden_entries_and_subtrees() {
+    let t = tree();
+    t.file(r"secret\inside.txt", 1);
+    hide(&t.path().join("secret"));
+    hide(&t.path().join("README.md"));
+    let base = t.arg();
+    let visible = lines(&run(WALK, &["-r", &base]).1, &base);
+    assert!(!visible.iter().any(|l| l.starts_with("secret") || l == "README.md"), "{visible:?}");
+    let all = lines(&run(WALK, &["-r", "-a", &base]).1, &base);
+    assert!(all.contains(&r"secret\inside.txt".to_string()));
+    assert!(all.contains(&"README.md".to_string()));
+    let (n, _) = run(WALK, &[&t.path().join("secret").to_string_lossy()]);
+    assert_eq!(n, 1, "a hidden PATH is still listed");
+}
+
+#[test]
+fn json_and_csv_output() {
+    let t = tree();
+    let base = t.arg();
+    let (_, out) = run(WALK, &["--json", &base, "Cargo"]);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["name"], "Cargo.toml");
+    assert_eq!(v["type"], "file");
+    assert_eq!(v["size"], 2000);
+    assert!(v["mtime"].as_str().unwrap().ends_with('Z'));
+    let (_, csv) = run(WALK, &["--csv", &base, "empty"]);
+    let rows: Vec<&str> = csv.lines().collect();
+    assert_eq!(rows[0], "path,type,size,mtime,attributes");
+    assert!(rows[1].contains(",dir,,"), "{csv}");
+}
+
+#[test]
+fn print0_sort_limit_and_count() {
+    let t = tree();
+    let base = t.arg();
+    let (_, out) = run(WALK, &["-0", "--sort", "size", "--reverse", "--limit", "2", "-t", "f", "-r", &base]);
+    let parts: Vec<&str> = out.split('\0').collect();
+    assert_eq!(parts.len(), 3);
+    assert!(parts[0].ends_with(r"src\main.rs"));
+    assert!(parts[1].ends_with("Cargo.toml"));
+    assert_eq!(parts[2], "");
+    let (n, out) = run(WALK, &["--count", "-r", &base]);
+    assert_eq!((n, out.as_str()), (11, "11\n"));
+}
+
+#[test]
+fn display_path_keeps_typed_base() {
+    let t = tree();
+    let base = format!("{}\\", t.arg());
+    let (_, out) = run(WALK, &[&base, "README"]);
+    assert_eq!(out, format!("{base}README.md\n"));
+}
+
+#[test]
+fn single_argument_is_pattern_when_not_a_directory() {
+    let t = tree();
+    let cwd = std::env::current_dir().unwrap();
+    let cli = Cli::try_parse_from(["lsplus", "Cargo.toml"]).unwrap();
+    let mut out = Vec::new();
+    // The crate root has Cargo.toml; the argument is not a directory, so it is a pattern on ".".
+    std::env::set_current_dir(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let n = app::run(&cli, WALK, &mut out, false).unwrap();
+    std::env::set_current_dir(cwd).unwrap();
+    assert_eq!((n, String::from_utf8(out).unwrap()), (1, "Cargo.toml\n".to_string()));
+    let (n, _) = run(WALK, &[&t.arg()]);
+    assert_eq!(n, 5, "an existing directory is the PATH");
+}
+
+#[test]
+fn long_paths_are_walked() {
+    let t = TempTree::new("long");
+    let segment = "d".repeat(60);
+    let mut rel = String::new();
+    for _ in 0..6 {
+        rel.push_str(&segment);
+        rel.push('\\');
+    }
+    let deep = format!(r"\\?\{}\{rel}", t.arg());
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(format!("{deep}target.txt"), b"x").unwrap();
+    assert!(deep.len() > 300);
+    let base = t.arg();
+    let (n, out) = run(WALK, &["-r", &base, "target"]);
+    assert_eq!(n, 1);
+    assert!(out.trim_end().len() > 260, "the printed path is longer than MAX_PATH");
+}
+
+#[test]
+fn invalid_utf16_names_are_listed() {
+    let t = TempTree::new("utf16");
+    let name = OsString::from_wide(&[0xD800, u16::from(b'x')]);
+    fs::write(t.path().join(name), b"x").unwrap();
+    let base = t.arg();
+    let (n, out) = run(WALK, &[&base]);
+    assert_eq!(n, 1);
+    assert!(out.ends_with("\u{FFFD}x\n"), "{out:?}");
+}
+
+#[test]
+fn file_path_argument_is_an_error() {
+    let t = tree();
+    let file = t.path().join("README.md");
+    let cli = Cli::try_parse_from(["lsplus".into(), file.into_os_string(), OsString::from("x")]).unwrap();
+    let err = app::run(&cli, WALK, Vec::new(), false).unwrap_err();
+    assert!(err.to_string().contains("is not a directory"), "{err}");
+}
