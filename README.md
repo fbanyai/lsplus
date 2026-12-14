@@ -325,9 +325,3 @@ On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets it
 - **Races**: the enumeration has no USN limit, so a file that changes during the scan is still listed. Its name or parent can be stale in that run. The next `--cache` run applies these changes from the journal.
 - **`OpenFileById` hint handle**: lsplus opens the volume root directory as the hint handle. On an unusual mount setup, this open can fail. Then the MFT engine fails and lsplus uses the walk.
 - **Memory**: the index uses about 60 bytes for each entry, plus the cache file bytes during a load. A volume with 10 million entries needs about 1 GB.
-
-## TODO
-
-- Add a `MetadataSource` that parses `$MFT` records (`$STANDARD_INFORMATION`, `$DATA`), so that `-l`, `--json` and size or time filters do not open each file.
-- Show all names of a hard-linked file (needs the `$FILE_NAME` attributes from a `$MFT` parser).
-- Measure the cold enumeration on an SSD volume with 1 to 2 million entries, and add the numbers to [Benchmarks](#benchmarks).
