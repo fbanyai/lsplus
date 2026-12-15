@@ -34,6 +34,7 @@ The last line goes to stderr, and only when stdout is a terminal.
 - [Long format](#long-format)
 - [Options](#options)
 - [How it works](#how-it-works)
+- [GUI](#gui)
 - [Development](#development)
 - [Benchmarks](#benchmarks)
 - [Known limits](#known-limits)
@@ -233,11 +234,48 @@ To limit disk writes, lsplus writes the cache file again only after a full resca
 
 For the design decisions and the remaining risks, see [docs/design.md](docs/design.md).
 
+## GUI
+
+`lsplus-gui` is a desktop window for the same search. It uses egui, and it needs Rust 1.95 or later. The look is "Signal Brutalist" (reference image: [docs/gui/signal-brutalist.png](docs/gui/signal-brutalist.png)).
+
+```powershell
+cargo run -p lsplus-gui
+cargo build --release -p lsplus-gui
+target\release\lsplus-gui.exe [PATH] [PATTERN]
+```
+
+`PATH` and `PATTERN` follow the same one-argument rule as the CLI. `PATH` is the scope for that run only.
+
+### Engines
+
+- **Elevated, on NTFS**: MFT mode. The index loads one time (from the `--cache` file when it exists). Each change of the query starts a search after about 120 ms. The index follows the USN journal.
+- **Not elevated, or not NTFS**: walk mode. Press Enter to start the search. Results show while they arrive. The "Restart as administrator" button starts the GUI again with elevation. The GUI never asks for elevation at start.
+
+### Window
+
+- Scope menu: the fixed drives, or "Browse folder...". One scope is active at a time.
+- Mode toggle: substring, glob or regex.
+- Filter chips: type, extensions, size (for example `+10M`), newer, older, include hidden, match on full path.
+- Results table: Name (the match is on a yellow highlight), Path, Size, Modified. A match counter and a status bar show the engine, the entries, the matches, the time and messages.
+- Enter or double-click opens the row. Ctrl+Enter shows it in Explorer. The context menu has Open, Reveal in Explorer and Copy path. Up and Down move the selection.
+
+### Quick launcher
+
+Press Ctrl+Alt+Space to open a small search box with the first 8 results. Enter opens a result, Ctrl+Enter shows it in Explorer, and Escape hides the box. When you close the main window, it hides to the tray. The tray menu has Open and Quit.
+
+### Files and limits
+
+- The GUI writes `%LOCALAPPDATA%\lsplus\gui.json` (scope, mode and hotkey text) and the lsplus cache file. It never writes to the scanned volume. There is no settings screen: edit `gui.json` to change the hotkey.
+- The table holds the first 1,000,000 matches and shows the full count.
+- A sort by Path, Size or Modified needs 100,000 matches or fewer. A sort by Name has no limit.
+- An empty query starts no search.
+- A running index load cannot be cancelled. A new scope waits for it.
+
 ## Development
 
 ```powershell
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 These tests do not need elevation. They cover:
@@ -247,6 +285,7 @@ These tests do not need elevation. They cover:
 - All filters and output formats, including the grouped `-l` format.
 - The directory walk against a temporary directory: long paths, invalid UTF-16 names, hidden entries.
 - The binary: exit codes and a closed pipe.
+- The GUI logic (queries, filters, sorts, selection, stale results), which runs without a window.
 
 The MFT tests need an elevated prompt. They are marked `#[ignore]`. To run them:
 
@@ -258,7 +297,7 @@ The MFT tests need an elevated prompt. They are marked `#[ignore]`. To run them:
 cargo test --test mft -- --ignored --test-threads=1
 ```
 
-These tests compare the MFT engine with the directory walk on the same tree, compare sizes and times, count the entries of the volume, and find a file that changes during the scan. They also check that `--cache` follows the USN journal: create, rename, delete, and hard link removal, also with a parent path longer than MAX_PATH. The cache test uses a temporary `LOCALAPPDATA`, so it does not change your real cache.
+These tests compare the MFT engine with the directory walk on the same tree, compare sizes and times, count the entries of the volume, and find a file that changes during the scan. They also check that `--cache` follows the USN journal: create, rename, delete, and hard link removal, also with a parent path longer than MAX_PATH. The cache test uses a temporary `LOCALAPPDATA`, so it does not change your real cache. A test also checks that a live index follows the journal (`live_index_follows_the_journal`).
 
 ## Benchmarks
 

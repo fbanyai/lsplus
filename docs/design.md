@@ -21,6 +21,21 @@
 - **Parallel enumeration was tested and removed**: 2 to 16 threads on separate volume handles, each with its own MFT range, gave no gain on a 6.2 GB MFT. The kernel call is disk-bound.
 - **Pinned versions**: `windows` is pinned to 0.58.0, and the other crates to exact versions. No crate is added beyond the requested list, except `criterion` as a dev-dependency for the benchmark.
 
+## GUI design decisions
+
+The GUI is the workspace crate `gui/` (`lsplus-gui`). It uses eframe/egui 0.38.0 and the "Signal Brutalist" identity (reference: `docs/gui/signal-brutalist.png`; the Archivo fonts in `gui/assets/fonts/` are under the SIL Open Font License).
+
+- **One search path**: the library has a structured API, so that the CLI and the GUI share one search and one journal path. `ItemSink` (`wants_more`, `push`, `end_group`) is the output side; `Sink<W>` implements it, and `walk` is generic over it. `filter::compile_pattern` and `Matcher::find` (the byte range of the first match) serve the highlight. `search::name_candidates` and `search::matches` (scope, depth, hidden, full path, cancel flag; no size or time check) serve both the MFT search and the GUI.
+- **Live index**: `cache::LiveIndex` (`open`, `index`, `refresh`, `journal_active`) keeps the index in memory and follows the USN journal. `load_or_build` is a wrapper over the same code. An entry number (`u32`) is valid only until the next `refresh`. An error in a refresh links the index, and the next refresh does a full rescan. A journal that stops gives one rescan and then no more updates. The cache file format did not change.
+- **One worker thread**: it owns the `Volume` and the `LiveIndex`. Entry numbers never go to the UI. The UI gets the path, size and time of the visible rows, tagged with a view number. Rows of an old view are dropped. Each search has its own cancel flag. The UI thread never waits for the worker.
+- **Scope after a refresh**: a `Scope::Dir` holds an entry number, so the worker resolves the scope again after each refresh that changed the index.
+- **Limits**: the table holds 1,000,000 rows, because the egui table scroll position is a 32-bit float. A sort by path, size or time needs a path or metadata for each match, so it has a limit of 100,000 matches.
+- **eframe 0.38**: the app uses `App::ui` and `App::logic`. A hidden root window runs only `logic`, so the tray and hotkey events are handled there.
+- **Window-free logic**: the UI logic is in the `session` module, so tests can drive it without a window. Most GUI tests are there.
+- **Start as invoker**: the GUI has no elevation manifest. It elevates only when the user clicks "Restart as administrator" (`restart_elevated`, `ShellExecuteW` with `runas`, same arguments and current directory).
+- **Win32 in the library**: the GUI crate has `#![forbid(unsafe_code)]`. Its Win32 calls (`is_elevated`, `restart_elevated`, `shell_open`, `shell_reveal`, `fixed_drives`) are in `src/ntfs/sys.rs`.
+- **Rust versions**: the `gui` crate has `rust-version = "1.95"`. The CLI crate keeps 1.80. The `thiserror` pin is `=2.0.18`, because an eframe dependency needs it.
+
 ## Remaining risks
 
 - **Undocumented behavior**: `FSCTL_ENUM_USN_DATA` with `MFT_ENUM_DATA_V0` returns V2 records on NTFS. If a future Windows version returns V3 records with 128-bit IDs on NTFS, lsplus skips IDs that do not fit in 64 bits.
@@ -28,3 +43,6 @@
 - **Races**: the enumeration has no USN limit, so a file that changes during the scan is still listed. Its name or parent can be stale in that run. The next `--cache` run applies these changes from the journal.
 - **`OpenFileById` hint handle**: lsplus opens the volume root directory as the hint handle. On an unusual mount setup, this open can fail. Then the MFT engine fails and lsplus uses the walk.
 - **Memory**: the index uses about 60 bytes for each entry, plus the cache file bytes during a load. A volume with 10 million entries needs about 1 GB.
+- **GUI, not checked on screen**: the quick launcher, the tray, the hide and show of the window, and the results screen were not seen in a real session. The elevated MFT tests were not run on the final code.
+- **GUI index load**: a running index load cannot be cancelled, so a new scope waits for it.
+- **GUI shell calls**: `shell_reveal` with unusual names and the message for a refused UAC prompt were not run against the real shell.

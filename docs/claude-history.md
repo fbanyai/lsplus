@@ -4,6 +4,15 @@
 
 ## Open TODOs
 
+- [ ] Run the elevated MFT tests on the final code, with the new `live_index_follows_the_journal`: `cargo test --test mft -- --ignored --test-threads=1`. Not run in the GUI session (shell not elevated). One earlier non-elevated run of the ignored tests did not end, and its process was stopped by hand. The cause is not known.
+- [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted.
+- [ ] Check by hand: the quick launcher (Ctrl+Alt+Space, also in an elevated process), the tray menu, hide to the tray and show again, the wake-up of a hidden window, the launcher position and focus. Not seen on screen.
+- [ ] Compare the results screen and the launcher with `docs/gui/signal-brutalist.png`. Only the start screen was seen.
+- [ ] Run `shell_reveal` with unusual names and the UAC-refused message against the real shell.
+- [ ] Let the user cancel a running index load (a new scope waits for it now).
+- [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
+- [ ] Add an application icon and a version resource to `lsplus-gui.exe`.
+- [ ] Decide push and merge order: `feat/lsplus-gui` depends on the unmerged `feat/lsplus-cli`.
 - [ ] Rerun the elevated MFT tests on the final code: `cargo test --test mft -- --ignored --test-threads=1`. The last run was before commits `18233e7`..`9c82b24` (glob detection, bare drive, timing line, grouped `-l`). The grouped `-l` change touched `app.rs` `search_mft`.
 - [ ] Check by hand in a real terminal: the `lsplus: N matches in T` stderr line and the live flush of `-l`. The refuter's shell had no console, so it checked these only by reading the code.
 - [ ] Run the walk with an unreadable subdirectory (non-elevated, for example `C:\Windows\System32\config` below the PATH). Expect one stderr line for each such directory, with the path and the Win32 code. Only code-traced so far.
@@ -17,6 +26,15 @@
 - A drive-relative PATH such as `C:foo` prints paths as typed (`C:foo\x`). Only a bare `C:` is made absolute. Valid Windows paths, but inconsistent.
 
 ## Sessions
+
+### 2026-12-15 - GUI crate (egui, Signal Brutalist), structured library API
+
+- Branch `feat/lsplus-gui`, made from the unmerged `feat/lsplus-cli`. The user picked the "Signal Brutalist" identity from 5 generated samples (`docs/gui/signal-brutalist.png`).
+- User decisions: egui (pure Rust); start as invoker with a "Restart as administrator" button (no manifest elevation); a full window and a quick launcher in the first version; the index stays in memory and follows the USN journal; one scope that the user selects (a drive or a folder); global hotkey Ctrl+Alt+Space.
+- Library: `ItemSink`, `compile_pattern`, `Matcher::find`, `src/search.rs`, `cache::LiveIndex`, and the Win32 helpers in `src/ntfs/sys.rs` (`is_elevated`, `restart_elevated`, `shell_open`, `shell_reveal`, `fixed_drives`). The root `Cargo.toml` is now a workspace; `thiserror` moved to `=2.0.18`.
+- GUI crate `gui/` (`lsplus-gui`): engine worker thread, window-free `session` logic, results table, quick launcher, tray, `gui.json` config. Details are in `docs/design.md`.
+- Review: library had one major finding (a half-updated index after a failed refresh), fixed. GUI had a blocker (an old entry number stayed as the scope after a refresh) and defects (Enter opened a row of an older query), fixed. Three refuter rounds for the GUI.
+- Final checks: lint clean; 95 library unit tests, 21 walk tests, 100 GUI tests. The shell was not elevated, so the MFT tests and the manual GUI checks did not run (see the open TODOs).
 
 ### 2026-12-14 — lsplus built from spec; glob detection, bare drive, timing line, grouped -l
 

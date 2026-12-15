@@ -6,11 +6,13 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 
 - Rust stable (edition 2021, MSVC target), `windows` crate pinned to `=0.58.0`; all crates pinned with `=`.
 - `clap` derive, `rayon`, `regex`, `globset`, `memchr`, `bincode` 1 (cache), `owo-colors`, `criterion` (bench only).
+- Workspace: the `gui/` crate (`lsplus-gui`) uses eframe/egui `=0.38.0` and needs Rust 1.95. The CLI crate keeps 1.80.
 
 ## Commands
 
-- Lint: `cargo clippy --all-targets -- -D warnings`
-- Tests: `cargo test`
+- Lint: `cargo clippy --workspace --all-targets -- -D warnings`
+- Tests: `cargo test --workspace`
+- GUI: `cargo run -p lsplus-gui`
 - Elevated MFT tests (admin prompt, %TEMP% on NTFS, ~5 min): `cargo test --test mft -- --ignored --test-threads=1`
 - Bench: `cargo bench --bench match_speed`
 - Release: `cargo build --release` → `target\release\lsplus.exe`
@@ -22,6 +24,8 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 - `src/ntfs/`: the only `unsafe` code (volume, usn, records, meta, find, sys, RAII handles).
 - `src/index.rs`: struct-of-arrays index, `PathResolver`, `ScopeFilter`, journal `apply`.
 - `src/filter.rs`, `src/output.rs` (formats, `Sink`, grouped `-l`), `src/walk.rs`, `src/cache.rs`, `src/cli.rs`.
+- `src/search.rs`: search shared by the CLI and the GUI (`name_candidates`, `matches`).
+- `gui/src/`: the egui app. One worker thread (`engine`), window-free logic in `session`. See `docs/design.md`.
 - `src/lib.rs` exposes modules so tests and the bench can drive `app::run` with `EngineChoice`.
 
 ## Critical Rules
@@ -31,16 +35,19 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 - MFT enumeration uses `HighUsn = i64::MAX`; a cut-off drops files that change during the scan.
 - A journal `HARD_LINK_CHANGE` record must not be applied by name; resolve the current link via `OpenFileById` (see `cache::resolve_link_changes`).
 - Paths built for Win32 calls need the `\\?\` prefix (long paths, trailing dots).
-- Integration tests for the walk must force `EngineChoice::Walk`: the dev shell is elevated, so `Auto` takes the MFT path. Tests that change the CWD hold `CWD_LOCK`.
+- The GUI writes only `%LOCALAPPDATA%\lsplus\gui.json` and the cache file. `gui` has `#![forbid(unsafe_code)]`: put its Win32 calls in `src/ntfs/sys.rs`.
+- A `LiveIndex` entry number is valid only until the next `refresh`.
+- Integration tests for the walk must force `EngineChoice::Walk`: the dev shell can be elevated (check with `lsplus::ntfs::sys::is_elevated` or `fsutil dirty query C:`), and then `Auto` takes the MFT path. Tests that change the CWD hold `CWD_LOCK`.
 - In auto-glob mode (pattern has `*`/`?`, no `-g`), `[ ] { }` are escaped (`filter::auto_glob`).
 
 ## Detail Docs
 
-| Doc                                              | When to read                                                        |
-| ------------------------------------------------ | ------------------------------------------------------------------- |
-| [README.md](README.md)                           | User-facing behavior, options, limits, benchmarks |
-| [docs/claude-history.md](docs/claude-history.md) | Past sessions, open TODOs, known bugs                               |
-| [docs/design.md](docs/design.md) | Design decisions and remaining risks, before changing engines, index, cache or output |
+| Doc                                                            | When to read                                                                                   |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| [README.md](README.md)                                         | User-facing behavior, options, limits, benchmarks                                              |
+| [docs/claude-history.md](docs/claude-history.md)               | Past sessions, open TODOs, known bugs                                                          |
+| [docs/design.md](docs/design.md)                               | Design decisions and remaining risks, before changing engines, index, cache, output or the GUI |
+| [docs/gui/signal-brutalist.png](docs/gui/signal-brutalist.png) | Visual reference for the GUI identity                                                          |
 
 ## Session Notes
 
