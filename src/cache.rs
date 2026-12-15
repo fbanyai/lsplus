@@ -106,6 +106,11 @@ fn stale_reason(cache: &CacheFile, vol: &Volume, journal: &JournalInfo) -> Optio
     if !cache.index.validate() {
         return Some("the cache file is damaged".into());
     }
+    journal_reason(cache, journal)
+}
+
+/// Checks the saved journal position against the journal. Returns the reason to rescan.
+fn journal_reason(cache: &CacheFile, journal: &JournalInfo) -> Option<String> {
     if cache.journal_id != journal.journal_id {
         return Some("the USN journal ID changed".into());
     }
@@ -121,54 +126,169 @@ fn stale_reason(cache: &CacheFile, vol: &Volume, journal: &JournalInfo) -> Optio
 /// Returns a current index: from the cache plus the journal, or from a full scan.
 /// Writes the cache after a full scan or after many journal records.
 pub fn load_or_build(vol: &Volume) -> anyhow::Result<(Index, CacheOutcome, CacheTimes)> {
-    let mut times = CacheTimes::default();
-    let Some(journal) = vol.query_journal()? else {
-        return Ok((build_index(vol)?, CacheOutcome::Disabled, times));
-    };
-    let path = cache_path(vol.info().serial)?;
-
-    let t = Instant::now();
-    let loaded = load(&path);
-    times.load = t.elapsed();
-    let reason = match loaded {
-        Ok(None) => "no cache file".to_string(),
-        Err(e) => format!("{e:#}"),
-        Ok(Some(mut cache)) => match stale_reason(&cache, vol, &journal) {
-            Some(reason) => reason,
-            None => {
-                let t = Instant::now();
-                cache.index.build_record_map();
-                match apply_journal(vol, &journal, &mut cache)? {
-                    Ok(applied) => {
-                        times.journal = t.elapsed();
-                        let saved = applied >= SAVE_AFTER_RECORDS;
-                        if saved {
-                            times.save = compact_and_save(&path, &mut cache);
-                        }
-                        return Ok((cache.index, CacheOutcome::Loaded { applied, saved }, times));
-                    }
-                    Err(reason) => reason,
-                }
-            }
-        },
-    };
-
-    let mut cache = CacheFile {
-        magic: MAGIC,
-        version: VERSION,
-        serial: vol.info().serial,
-        journal_id: journal.journal_id,
-        next_usn: journal.next_usn,
-        index: build_index(vol)?,
-    };
-    times.save = compact_and_save(&path, &mut cache);
-    Ok((cache.index, CacheOutcome::Rebuilt(reason), times))
+    let (live, outcome, times) = LiveIndex::open(vol)?;
+    Ok((live.cache.index, outcome, times))
 }
 
-/// Applies the journal from `cache.next_usn`, then links the index.
+/// What `LiveIndex::refresh` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refresh {
+    /// Journal records applied in place. It is 0 after a rescan.
+    pub applied: u64,
+    /// The reason for a full rescan, or `None` when the journal was applied in place.
+    pub rebuilt: Option<String>,
+}
+
+/// An index that stays current from the USN journal. It owns the journal position.
+///
+/// Entry numbers from `index()` are valid only until the next `refresh`: a rescan or a
+/// compaction before a save renumbers the entries.
+pub struct LiveIndex {
+    cache: CacheFile,
+    /// The cache file. `None` when the journal is not active, so nothing is saved or refreshed.
+    path: Option<PathBuf>,
+    /// Journal records applied since the cache file was written.
+    unsaved: u64,
+    /// A journal apply failed half way, so the next `refresh` starts with a full rescan.
+    needs_rescan: bool,
+}
+
+impl LiveIndex {
+    /// Loads the cache and applies the journal, or scans the volume. Writes the cache after a
+    /// full scan or after many journal records.
+    pub fn open(vol: &Volume) -> anyhow::Result<(Self, CacheOutcome, CacheTimes)> {
+        let mut times = CacheTimes::default();
+        let Some(journal) = vol.query_journal()? else {
+            let cache = new_cache(vol, 0, 0, build_index(vol)?);
+            return Ok((Self { cache, path: None, unsaved: 0, needs_rescan: false }, CacheOutcome::Disabled, times));
+        };
+        let path = cache_path(vol.info().serial)?;
+
+        let t = Instant::now();
+        let loaded = load(&path);
+        times.load = t.elapsed();
+        let reason = match loaded {
+            Ok(None) => "no cache file".to_string(),
+            Err(e) => format!("{e:#}"),
+            Ok(Some(mut cache)) => match stale_reason(&cache, vol, &journal) {
+                Some(reason) => reason,
+                None => {
+                    let t = Instant::now();
+                    cache.index.build_record_map();
+                    match apply_journal(vol, &journal, &mut cache)? {
+                        Ok(applied) => {
+                            times.journal = t.elapsed();
+                            let saved = applied >= SAVE_AFTER_RECORDS;
+                            if saved {
+                                times.save = compact_and_save(&path, &mut cache);
+                            }
+                            let unsaved = if saved { 0 } else { applied };
+                            return Ok((Self { cache, path: Some(path), unsaved, needs_rescan: false }, CacheOutcome::Loaded { applied, saved }, times));
+                        }
+                        Err(reason) => reason,
+                    }
+                }
+            },
+        };
+
+        let mut cache = rescan(vol, &journal)?;
+        times.save = compact_and_save(&path, &mut cache);
+        Ok((Self { cache, path: Some(path), unsaved: 0, needs_rescan: false }, CacheOutcome::Rebuilt(reason), times))
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.cache.index
+    }
+
+    /// `false` when the journal is not active (or went away): the index does not update.
+    pub fn journal_active(&self) -> bool {
+        self.path.is_some()
+    }
+
+    /// Applies the journal records since the last call. A gap in the journal, a new journal ID
+    /// or a hard link that cannot be resolved starts a full rescan. So does the call after a
+    /// failed one. Writes the cache after a rescan, or when the records since the last write
+    /// reach `SAVE_AFTER_RECORDS`.
+    ///
+    /// When the journal is not active, this does nothing. When an active journal goes away,
+    /// the index is rescanned once and then no longer saved or updated.
+    ///
+    /// On an `Err` the index stays linked and usable, but may miss changes.
+    pub fn refresh(&mut self, vol: &Volume) -> anyhow::Result<Refresh> {
+        let Some(path) = self.path.clone() else {
+            return Ok(Refresh { applied: 0, rebuilt: None });
+        };
+        let Some(journal) = vol.query_journal()? else {
+            self.cache = new_cache(vol, 0, 0, build_index(vol)?);
+            self.path = None;
+            self.unsaved = 0;
+            self.needs_rescan = false;
+            return Ok(Refresh { applied: 0, rebuilt: Some(JOURNAL_LOST.to_string()) });
+        };
+        let reason = match rescan_reason(self.needs_rescan, &journal, &self.cache) {
+            Some(reason) => reason,
+            None => match apply_journal(vol, &journal, &mut self.cache) {
+                Err(e) => {
+                    self.needs_rescan = true;
+                    return Err(e);
+                }
+                Ok(Ok(applied)) => {
+                    self.unsaved += applied;
+                    if self.unsaved >= SAVE_AFTER_RECORDS {
+                        compact_and_save(&path, &mut self.cache);
+                        self.unsaved = 0;
+                    }
+                    return Ok(Refresh { applied, rebuilt: None });
+                }
+                Ok(Err(reason)) => reason,
+            },
+        };
+        self.needs_rescan = true;
+        self.cache = rescan(vol, &journal)?;
+        self.needs_rescan = false;
+        compact_and_save(&path, &mut self.cache);
+        self.unsaved = 0;
+        Ok(Refresh { applied: 0, rebuilt: Some(reason) })
+    }
+}
+
+const JOURNAL_LOST: &str = "the USN journal is no longer active";
+
+/// The reason for a full rescan before the journal is applied, or `None` to apply it.
+fn rescan_reason(needs_rescan: bool, journal: &JournalInfo, cache: &CacheFile) -> Option<String> {
+    if needs_rescan {
+        return Some("an earlier refresh failed".to_string());
+    }
+    journal_reason(cache, journal)
+}
+
+fn new_cache(vol: &Volume, journal_id: u64, next_usn: i64, index: Index) -> CacheFile {
+    CacheFile { magic: MAGIC, version: VERSION, serial: vol.info().serial, journal_id, next_usn, index }
+}
+
+/// A new cache from a full scan, positioned at the end of `journal` as read before the scan.
+fn rescan(vol: &Volume, journal: &JournalInfo) -> anyhow::Result<CacheFile> {
+    Ok(new_cache(vol, journal.journal_id, journal.next_usn, build_index(vol)?))
+}
+
+/// Applies the journal from `cache.next_usn`, then links the index. The index is linked also
+/// when this fails, so it never stays half updated and unlinked.
 /// Returns the number of records, or `Err(reason)` when the cache needs a full rescan
 /// (a gap in the journal, or a hard link change that cannot be resolved).
 fn apply_journal(vol: &Volume, journal: &JournalInfo, cache: &mut CacheFile) -> anyhow::Result<Result<u64, String>> {
+    let result = apply_records(vol, journal, cache);
+    cache.index.link();
+    Ok(match result? {
+        Ok((applied, next)) => {
+            cache.next_usn = next;
+            Ok(applied)
+        }
+        Err(reason) => Err(reason),
+    })
+}
+
+/// Reads and applies the records. Returns the count and the USN to continue from.
+fn apply_records(vol: &Volume, journal: &JournalInfo, cache: &mut CacheFile) -> anyhow::Result<Result<(u64, i64), String>> {
     let mut applied = 0u64;
     let mut apply_err = None;
     let mut link_changes = Vec::new();
@@ -200,9 +320,7 @@ fn apply_journal(vol: &Volume, journal: &JournalInfo, cache: &mut CacheFile) -> 
     if let Err(reason) = resolve_link_changes(vol, cache, link_changes)? {
         return Ok(Err(reason));
     }
-    cache.index.link();
-    cache.next_usn = next;
-    Ok(Ok(applied))
+    Ok(Ok((applied, next)))
 }
 
 /// A hard link change record names the link that was added or removed, not the links that
@@ -275,6 +393,21 @@ mod tests {
         let mut p = String::new();
         crate::index::PathResolver::new(&back.index).full_path(1, &mut p);
         assert_eq!(p, r"C:\dir\file.txt");
+    }
+
+    fn journal(id: u64, first: i64, next: i64) -> JournalInfo {
+        JournalInfo { journal_id: id, first_usn: first, next_usn: next, lowest_valid_usn: first }
+    }
+
+    #[test]
+    fn rescan_is_chosen_by_flag_id_and_usn_range() {
+        let cache = sample_cache(); // journal 9, next_usn 1234
+        assert_eq!(rescan_reason(false, &journal(9, 0, 2000), &cache), None);
+        assert_eq!(rescan_reason(false, &journal(9, 1234, 1234), &cache), None, "an empty tail");
+        assert!(rescan_reason(true, &journal(9, 0, 2000), &cache).is_some(), "the flag wins");
+        assert!(rescan_reason(false, &journal(8, 0, 2000), &cache).unwrap().contains("ID"));
+        assert!(rescan_reason(false, &journal(9, 1300, 2000), &cache).unwrap().contains("no longer"));
+        assert!(rescan_reason(false, &journal(9, 0, 1000), &cache).unwrap().contains("after the end"));
     }
 
     #[test]

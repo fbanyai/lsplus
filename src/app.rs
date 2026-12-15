@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::cache::{self, CacheOutcome};
 use crate::cli::{Cli, ColorChoice};
-use crate::filter::{auto_glob, ignore_case_for, looks_like_glob, now_filetime, parse_exts, parse_time, Filter, Matcher, PatternKind};
+use crate::filter::{compile_pattern, now_filetime, parse_exts, parse_time, Filter};
 use crate::index::{record_number, Index, PathResolver, Scope, ScopeFilter, ROOT_RECORD};
 use crate::ntfs::error::ERROR_ACCESS_DENIED;
 use crate::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSource};
@@ -17,6 +17,7 @@ use crate::ntfs::sys;
 use crate::ntfs::volume::{self, strip_verbatim, Volume};
 use crate::ntfs::NtfsError;
 use crate::output::{group_key, join_display, Format, Item, Printer, Sink, SortKey};
+use crate::search;
 use crate::walk;
 
 /// Which engine to use. `Auto` is the CLI behavior; tests force one engine.
@@ -68,16 +69,7 @@ fn resolve(cli: &Cli, stdout_is_terminal: bool) -> anyhow::Result<Options> {
     let display_base = path_arg.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let path = path_arg.map_or_else(|| PathBuf::from("."), PathBuf::from);
 
-    let kind = if cli.regex {
-        PatternKind::Regex
-    } else if cli.glob || pattern.as_deref().is_some_and(looks_like_glob) {
-        PatternKind::Glob
-    } else {
-        PatternKind::Substring
-    };
-    let ignore_case = ignore_case_for(pattern.as_deref(), cli.ignore_case);
-    let auto = (kind == PatternKind::Glob && !cli.glob).then(|| pattern.as_deref().map(auto_glob)).flatten();
-    let matcher = Matcher::new(auto.as_deref().or(pattern.as_deref()), kind, ignore_case)?;
+    let matcher = compile_pattern(pattern.as_deref(), cli.regex, cli.glob, cli.ignore_case)?;
     let recursive = cli.recursive || cli.max_depth.is_some();
     let now = now_filetime();
     let filter = Filter {
@@ -334,16 +326,7 @@ fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats:
     let grouped = sink.grouped();
     let mut collected: Vec<(Item, u64)> = Vec::new();
 
-    // The name checks need no shared state, so they run in parallel. `collect` keeps the order.
-    let candidates: Vec<u32> = (0..index.len() as u32)
-        .into_par_iter()
-        .filter(|&i| {
-            let name = index.name(i);
-            index.is_live(i) && filter.match_attrs(index.attrs(i)) && filter.match_ext(name) && filter.match_name(name)
-        })
-        .collect();
-
-    for i in candidates {
+    for i in search::name_candidates(index, filter) {
         if !sink.wants_more() {
             break;
         }

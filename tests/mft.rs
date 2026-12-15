@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 
 use common::{lines, run, TempTree};
 use lsplus::app::EngineChoice;
+use lsplus::cache::{CacheOutcome, LiveIndex};
+use lsplus::index::PathResolver;
+use lsplus::ntfs::volume::{self, Volume};
 
 const ELEVATED: &str = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1";
 
@@ -144,6 +147,63 @@ fn cache_follows_the_journal() {
     let names = run_long();
     assert_eq!(names.len(), 1);
     assert!(names[0].ends_with("hl-probe-long-b.txt"), "long path: {names:?}");
+}
+
+#[test]
+#[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
+fn live_index_follows_the_journal() {
+    let t = tree();
+    let appdata = TempTree::new("appdata-live");
+    // The test must not touch the real cache. It sets a process-wide variable, like
+    // `cache_follows_the_journal`, so the tests run with --test-threads=1.
+    std::env::set_var("LOCALAPPDATA", appdata.path());
+    let vol = Volume::open(volume::locate(t.path()).unwrap()).unwrap();
+    let has = |live: &LiveIndex, name: &str| (0..live.index().len() as u32).any(|i| live.index().is_live(i) && live.index().name(i) == name);
+    // The full path of the live entry with this name, built from the parent links.
+    let path_of = |live: &LiveIndex, name: &str| -> Option<String> {
+        let index = live.index();
+        let i = (0..index.len() as u32).find(|&i| index.is_live(i) && index.name(i) == name)?;
+        let mut out = String::new();
+        PathResolver::new(index).full_path(i, &mut out);
+        Some(out)
+    };
+    let base = std::fs::canonicalize(t.path()).unwrap();
+    let base = volume::strip_verbatim(&base.to_string_lossy()).to_string();
+    let same = |got: Option<String>, want: String| {
+        assert!(got.as_deref().is_some_and(|g| g.eq_ignore_ascii_case(&want)), "{got:?} != {want}");
+    };
+
+    let (mut live, outcome, _) = LiveIndex::open(&vol).unwrap();
+    assert!(matches!(outcome, CacheOutcome::Rebuilt(_)), "no cache file yet: {outcome:?}");
+    assert!(has(&live, "README.md"), "{ELEVATED}");
+    assert!(!has(&live, "live-probe.txt"));
+
+    let probe = t.file(r"src\live-probe.txt", 1);
+    let r = live.refresh(&vol).unwrap();
+    assert_eq!(r.rebuilt, None);
+    assert!(r.applied > 0, "the journal has the new file");
+    assert!(has(&live, "live-probe.txt"), "a new file comes from the journal");
+    same(path_of(&live, "live-probe.txt"), format!(r"{base}\src\live-probe.txt"));
+
+    let renamed = t.path().join("live-probe-renamed.txt");
+    std::fs::rename(&probe, &renamed).unwrap();
+    live.refresh(&vol).unwrap();
+    assert!(has(&live, "live-probe-renamed.txt"));
+    assert!(!has(&live, "live-probe.txt"), "the old name is gone after a rename");
+    same(path_of(&live, "live-probe-renamed.txt"), format!(r"{base}\live-probe-renamed.txt"));
+
+    std::fs::remove_file(&renamed).unwrap();
+    live.refresh(&vol).unwrap();
+    assert!(!has(&live, "live-probe-renamed.txt"), "a deleted file is removed");
+
+    let quiet = live.refresh(&vol).unwrap();
+    assert_eq!(quiet.rebuilt, None);
+
+    // A second open loads the saved file and replays the journal.
+    t.file("after-open.txt", 1);
+    let (live2, outcome, _) = LiveIndex::open(&vol).unwrap();
+    assert!(matches!(outcome, CacheOutcome::Loaded { .. }), "{outcome:?}");
+    assert!(has(&live2, "after-open.txt"));
 }
 
 #[test]

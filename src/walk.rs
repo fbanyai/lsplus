@@ -2,7 +2,6 @@
 //!
 //! The walk does not follow reparse points (junctions, symbolic links), so it cannot loop.
 
-use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +14,7 @@ use crate::ntfs::find::{read_dir, FindData};
 use crate::ntfs::meta::FileMeta;
 use crate::ntfs::volume::strip_verbatim;
 use crate::ntfs::NtfsError;
-use crate::output::{join_display, Item, Sink};
+use crate::output::{join_display, Item, ItemSink};
 
 /// Counters of one walk.
 #[derive(Debug, Default)]
@@ -120,7 +119,7 @@ fn spawn_dir<'s>(scope: &rayon::Scope<'s>, shared: &'s Shared<'s>, dir: Vec<u16>
 /// The entries of `root` come first, in directory order. The subdirectories are read in
 /// parallel, so their order changes from run to run. An error on `root` itself is returned;
 /// errors below it are collected in `unreadable`.
-pub fn walk<W: Write>(root: &Path, display_base: &str, filter: &Filter, sink: &mut Sink<W>) -> anyhow::Result<WalkOutcome> {
+pub fn walk<S: ItemSink>(root: &Path, display_base: &str, filter: &Filter, sink: &mut S) -> anyhow::Result<WalkOutcome> {
     let root_wide: Vec<u16> = root.as_os_str().encode_wide().collect();
     let root_text = root.to_string_lossy();
     let shared = Shared {

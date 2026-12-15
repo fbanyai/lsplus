@@ -1,5 +1,6 @@
 //! Name matching and entry filters.
 
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
@@ -84,25 +85,52 @@ impl Matcher {
         match self {
             Self::All => true,
             Self::Literal(f) => f.find(s.as_bytes()).is_some(),
-            Self::CaselessAscii(needle) => contains_ascii_caseless(s.as_bytes(), needle),
+            Self::CaselessAscii(needle) => find_ascii_caseless(s.as_bytes(), needle).is_some(),
             Self::Caseless(r) | Self::Regex(r) => r.is_match(s),
             Self::Glob(g) => g.is_match(s),
         }
     }
+
+    /// The byte range of the first match in `s`, on char boundaries. `None` when there is no
+    /// match, and always `None` for `All` and `Glob`, which match the whole name.
+    pub fn find(&self, s: &str) -> Option<Range<usize>> {
+        match self {
+            Self::All | Self::Glob(_) => None,
+            Self::Literal(f) => f.find(s.as_bytes()).map(|start| start..start + f.needle().len()),
+            Self::CaselessAscii(needle) => find_ascii_caseless(s.as_bytes(), needle).map(|start| start..start + needle.len()),
+            Self::Caseless(r) | Self::Regex(r) => r.find(s).map(|m| m.range()),
+        }
+    }
 }
 
-/// `true` when `hay` contains `needle` (lower-case ASCII), with ASCII case folding.
+/// The start of the first match of `needle` (lower-case ASCII) in `hay`, with ASCII case folding.
 /// Non-ASCII bytes in `hay` only match themselves, so UTF-8 stays intact.
-fn contains_ascii_caseless(hay: &[u8], needle: &[u8]) -> bool {
+fn find_ascii_caseless(hay: &[u8], needle: &[u8]) -> Option<usize> {
     let Some((&first, rest)) = needle.split_first() else {
-        return true;
+        return Some(0);
     };
     if hay.len() < needle.len() {
-        return false;
+        return None;
     }
     let last_start = hay.len() - needle.len();
     memchr::memchr2_iter(first, first.to_ascii_uppercase(), &hay[..=last_start])
-        .any(|i| hay[i + 1..i + needle.len()].eq_ignore_ascii_case(rest))
+        .find(|&i| hay[i + 1..i + needle.len()].eq_ignore_ascii_case(rest))
+}
+
+/// Compiles the pattern of one search: reads it as a regex, a glob or a substring, and applies
+/// smart case. A pattern with `*` or `?` and no `glob` flag is an auto glob, where `[ ] { }`
+/// match themselves. `force_ignore_case` always ignores case.
+pub fn compile_pattern(pattern: Option<&str>, regex: bool, glob: bool, force_ignore_case: bool) -> Result<Matcher, FilterError> {
+    let kind = if regex {
+        PatternKind::Regex
+    } else if glob || pattern.is_some_and(looks_like_glob) {
+        PatternKind::Glob
+    } else {
+        PatternKind::Substring
+    };
+    let ignore_case = ignore_case_for(pattern, force_ignore_case);
+    let auto = (kind == PatternKind::Glob && !glob).then(|| pattern.map(auto_glob)).flatten();
+    Matcher::new(auto.as_deref().or(pattern), kind, ignore_case)
 }
 
 /// `true` when a pattern has `*` or `?`. Windows names cannot contain these characters,
@@ -543,5 +571,70 @@ mod tests {
         assert!(f.match_name("main.rs"));
         let f = Filter { matcher: m("src", PatternKind::Substring), ..Filter::default() };
         assert!(!f.match_name("main.rs"));
+    }
+
+    #[test]
+    fn find_returns_the_first_match_range() {
+        let literal = m("Read", PatternKind::Substring);
+        assert!(matches!(literal, Matcher::Literal(_)));
+        assert_eq!(literal.find("my-Read-Read"), Some(3..7));
+        assert_eq!(literal.find("my-read"), None, "case matters for a literal");
+
+        let ascii = m("readme", PatternKind::Substring);
+        assert!(matches!(ascii, Matcher::CaselessAscii(_)));
+        assert_eq!(ascii.find("The ReadME.md"), Some(4..10));
+        assert_eq!(ascii.find("Ünï-README"), Some(6..12), "bytes, after non-ASCII text");
+        assert_eq!(ascii.find("Read.me"), None);
+        assert_eq!(ascii.find("read"), None, "a needle longer than the name");
+
+        let caseless = m("ölfass", PatternKind::Substring);
+        assert!(matches!(caseless, Matcher::Caseless(_)));
+        let hay = "Das ÖLFASS leer";
+        let r = caseless.find(hay).unwrap();
+        assert_eq!(&hay[r.clone()], "ÖLFASS");
+        assert_eq!(r, 4..11);
+        assert_eq!(caseless.find("olfass"), None);
+
+        let regex = m(r"\d+", PatternKind::Regex);
+        assert_eq!(regex.find("ab123cd45"), Some(2..5));
+        assert_eq!(regex.find("abc"), None);
+
+        assert_eq!(m("*.rs", PatternKind::Glob).find("main.rs"), None, "a glob has no range");
+        assert_eq!(Matcher::All.find("main.rs"), None);
+    }
+
+    #[test]
+    fn compile_pattern_substring_uses_smart_case() {
+        let lower = compile_pattern(Some("readme"), false, false, false).unwrap();
+        assert!(lower.is_match("README.md"));
+        let upper = compile_pattern(Some("README"), false, false, false).unwrap();
+        assert!(upper.is_match("README.md"));
+        assert!(!upper.is_match("readme.md"));
+        assert!(compile_pattern(Some("README"), false, false, true).unwrap().is_match("readme.md"));
+        assert!(compile_pattern(None, false, false, false).unwrap().is_match("anything"));
+    }
+
+    #[test]
+    fn compile_pattern_auto_glob_keeps_brackets_literal() {
+        let g = compile_pattern(Some("file[1]*.t?t"), false, false, false).unwrap();
+        assert!(g.is_match("file[1]a.txt"));
+        assert!(!g.is_match("file1a.txt"));
+        let g = compile_pattern(Some("{a}*"), false, false, false).unwrap();
+        assert!(g.is_match("{a}.dat"));
+        assert!(!g.is_match("a.dat"));
+    }
+
+    #[test]
+    fn compile_pattern_explicit_glob_and_regex() {
+        let g = compile_pattern(Some("file[12].txt"), false, true, false).unwrap();
+        assert!(g.is_match("file1.txt"), "a character class works with an explicit glob");
+        assert!(!g.is_match("file[12].txt"));
+        let r = compile_pattern(Some(r"^a.c$"), true, false, false).unwrap();
+        assert!(r.is_match("abc"));
+        assert!(!r.is_match("abcd"));
+        let r = compile_pattern(Some("a*"), true, true, false).unwrap();
+        assert!(matches!(r, Matcher::Regex(_)), "regex wins over glob");
+        assert!(matches!(compile_pattern(Some("(x"), true, false, false), Err(FilterError::Regex { .. })));
+        assert!(matches!(compile_pattern(Some("a[b"), false, true, false), Err(FilterError::Glob { .. })));
     }
 }

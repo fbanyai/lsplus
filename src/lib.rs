@@ -13,6 +13,7 @@ pub mod cli;
 pub mod filter;
 pub mod index;
 pub mod output;
+pub mod search;
 pub mod walk;
 
 #[allow(unsafe_code)]

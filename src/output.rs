@@ -494,6 +494,29 @@ impl<W: Write> Sink<W> {
     }
 }
 
+/// Where an engine sends its matches. The CLI uses `Sink`; a GUI can supply its own.
+pub trait ItemSink {
+    /// `false` when more results change nothing, so the engine can stop.
+    fn wants_more(&self) -> bool;
+    fn push(&mut self, item: Item) -> io::Result<()>;
+    /// Called when one directory is complete.
+    fn end_group(&mut self) -> io::Result<()>;
+}
+
+impl<W: Write> ItemSink for Sink<W> {
+    fn wants_more(&self) -> bool {
+        Sink::wants_more(self)
+    }
+
+    fn push(&mut self, item: Item) -> io::Result<()> {
+        Sink::push(self, item)
+    }
+
+    fn end_group(&mut self) -> io::Result<()> {
+        Sink::end_group(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,9 @@ use clap::Parser;
 use common::{hide, lines, run, TempTree};
 use lsplus::app::{self, EngineChoice};
 use lsplus::cli::Cli;
+use lsplus::filter::Filter;
+use lsplus::output::{Item, ItemSink};
+use lsplus::walk;
 
 const WALK: EngineChoice = EngineChoice::Walk;
 
@@ -267,4 +270,57 @@ fn file_path_argument_is_an_error() {
     let cli = Cli::try_parse_from(["lsplus".into(), file.into_os_string(), OsString::from("x")]).unwrap();
     let err = app::run(&cli, WALK, Vec::new(), false).unwrap_err();
     assert!(err.to_string().contains("is not a directory"), "{err}");
+}
+
+/// Collects the items. It stops asking for more once `limit` items arrived.
+struct CollectSink {
+    items: Vec<Item>,
+    limit: Option<usize>,
+    groups: usize,
+}
+
+impl ItemSink for CollectSink {
+    fn wants_more(&self) -> bool {
+        self.limit.map_or(true, |l| self.items.len() < l)
+    }
+
+    fn push(&mut self, item: Item) -> std::io::Result<()> {
+        self.items.push(item);
+        Ok(())
+    }
+
+    fn end_group(&mut self) -> std::io::Result<()> {
+        self.groups += 1;
+        Ok(())
+    }
+}
+
+fn walk_into(t: &TempTree, limit: Option<usize>) -> CollectSink {
+    let filter = Filter { max_depth: u32::MAX, ..Filter::default() };
+    let mut sink = CollectSink { items: Vec::new(), limit, groups: 0 };
+    walk::walk(t.path(), &t.arg(), &filter, &mut sink).unwrap();
+    sink
+}
+
+#[test]
+fn walk_feeds_a_custom_sink() {
+    let t = tree();
+    let sink = walk_into(&t, None);
+    let mut names: Vec<String> = sink.items.iter().map(|i| i.path.strip_prefix(&t.arg()).unwrap().trim_start_matches('\\').to_string()).collect();
+    names.sort();
+    assert_eq!(names.len(), 11);
+    assert!(names.contains(&r"src\deep\inner\leaf.rs".to_string()));
+    assert!(names.contains(&"README.md".to_string()));
+    let readme = sink.items.iter().find(|i| i.name() == "README.md").unwrap();
+    assert_eq!(readme.meta.map(|m| m.size), Some(10), "the walk fills the metadata");
+    assert!(sink.groups >= 1, "a directory ends a group");
+}
+
+#[test]
+fn walk_stops_when_the_sink_wants_no_more() {
+    let t = tree();
+    for limit in [0, 1, 3, 6] {
+        let sink = walk_into(&t, Some(limit));
+        assert_eq!(sink.items.len(), limit, "limit {limit}: nothing is pushed after wants_more is false");
+    }
 }
