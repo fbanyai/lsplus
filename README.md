@@ -6,7 +6,8 @@ A fast `ls` and `find` for Windows. With administrator rights, it reads the NTFS
 - **Familiar**: `lsplus` lists a directory like `ls`. `lsplus -r C:\ report` searches like `find` or `locate`. `-l` prints like `ls -l` and `ls -lR`.
 - **Flexible matching**: substring with smart case, glob (`*.rs`), regex, full-path matching, and filters for type, extension, size and time.
 - **Script-friendly**: NDJSON, CSV, NUL-separated output, `--count`, and clear exit codes.
-- **Read-only**: it opens the volume and the files with read access only. The only file it writes is the optional `--cache` file.
+- **Read-only**: it opens the volume and the files with read access only. The only files it writes are the optional `--cache` file and the settings file of the GUI.
+- **Desktop window**: `lsplus-gui` gives the same search in a window with live results, a quick launcher and a tray icon. See [GUI](#gui).
 - **Safe fallback**: without administrator rights, or on FAT, exFAT, ReFS or network drives, it uses a parallel directory walk and says so on stderr.
 
 ## Quick start
@@ -44,7 +45,7 @@ The last line goes to stderr, and only when stdout is a terminal.
 Requirements:
 
 - Windows 10/11 or Windows Server 2019 and later, x86_64.
-- Rust stable 1.80 or later, with the `x86_64-pc-windows-msvc` target.
+- Rust stable 1.80 or later, with the `x86_64-pc-windows-msvc` target. The GUI needs Rust 1.95 or later.
 - For the fast path: an elevated prompt (Run as administrator).
 
 Install `lsplus` to `%USERPROFILE%\.cargo\bin` (which is on the PATH after a normal Rust install):
@@ -61,6 +62,12 @@ copy target\release\lsplus.exe C:\Tools\
 ```
 
 The binary is one file and needs no runtime.
+
+To install the GUI (`lsplus-gui.exe`) to the same directory:
+
+```powershell
+cargo install --path gui
+```
 
 ## Usage
 
@@ -362,6 +369,6 @@ On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets it
 - **Times**: `-l` shows the local time. `--json` and `--csv` show UTC. `--newer` and `--older` read a date as local midnight.
 - **Unreadable directories**: the directory walk skips a directory that it cannot read (for example, access denied) and prints one stderr line with the path and the Win32 error code.
 - **Metadata errors**: when lsplus cannot open a file by ID (deleted, access denied), its size and time are unknown. It fails a size or time filter, and `-l` shows `?`.
-- **Cache location**: `%LOCALAPPDATA%` can be on the volume that lsplus scans. The cache file is the only file that lsplus writes, and only with `--cache`.
+- **Cache location**: `%LOCALAPPDATA%` can be on the volume that lsplus scans. The CLI writes only the cache file, and only with `--cache`. The GUI writes the cache file and `gui.json` there.
 - **Single argument**: an existing directory name is read as `PATH`, not as `PATTERN`.
 - **Drive-relative paths**: a bare `C:` prints absolute paths, but a path such as `C:foo` prints paths as typed (`C:foo\...`).

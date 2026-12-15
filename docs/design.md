@@ -34,6 +34,8 @@ The GUI is the workspace crate `gui/` (`lsplus-gui`). It uses eframe/egui 0.38.0
 - **Window-free logic**: the UI logic is in the `session` module, so tests can drive it without a window. Most GUI tests are there.
 - **Start as invoker**: the GUI has no elevation manifest. It elevates only when the user clicks "Restart as administrator" (`restart_elevated`, `ShellExecuteW` with `runas`, same arguments and current directory).
 - **Win32 in the library**: the GUI crate has `#![forbid(unsafe_code)]`. Its Win32 calls (`is_elevated`, `restart_elevated`, `shell_open`, `shell_reveal`, `fixed_drives`) are in `src/ntfs/sys.rs`.
+- **Theme**: `theme.rs` forces the light theme (`ctx.set_theme(ThemePreference::Light)`) and sets the style with `ctx.all_styles_mut`. A style set for one theme only is lost when the system theme is dark: the corners become round and the table becomes grey.
+- **Start arguments**: `lsplus-gui [PATH] [PATTERN]` sets the scope and the query for one run. `PATH` is made absolute, so an elevated restart keeps it. The arguments also permit a screen check without key input.
 - **Rust versions**: the `gui` crate has `rust-version = "1.95"`. The CLI crate keeps 1.80. The `thiserror` pin is `=2.0.18`, because an eframe dependency needs it.
 
 ## Remaining risks
@@ -43,6 +45,7 @@ The GUI is the workspace crate `gui/` (`lsplus-gui`). It uses eframe/egui 0.38.0
 - **Races**: the enumeration has no USN limit, so a file that changes during the scan is still listed. Its name or parent can be stale in that run. The next `--cache` run applies these changes from the journal.
 - **`OpenFileById` hint handle**: lsplus opens the volume root directory as the hint handle. On an unusual mount setup, this open can fail. Then the MFT engine fails and lsplus uses the walk.
 - **Memory**: the index uses about 60 bytes for each entry, plus the cache file bytes during a load. A volume with 10 million entries needs about 1 GB.
-- **GUI, not checked on screen**: the quick launcher, the tray, the hide and show of the window, and the results screen were not seen in a real session. The elevated MFT tests were not run on the final code.
+- **GUI, not checked on screen**: the quick launcher, the tray, the hide and show of the window, and the MFT mode were not seen in a real session. Only the start screen and a walk-mode results screen were seen. The elevated MFT tests were not run on the final code.
+- **GUI style, not reviewed**: the last style round (`theme.rs`, `widgets.rs`, `view.rs`) came after the refuter pass. The lint and the tests ran on it, but no refuter read it.
 - **GUI index load**: a running index load cannot be cancelled, so a new scope waits for it.
 - **GUI shell calls**: `shell_reveal` with unusual names and the message for a refused UAC prompt were not run against the real shell.

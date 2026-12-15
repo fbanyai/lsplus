@@ -4,19 +4,21 @@
 
 ## Open TODOs
 
-- [ ] Run the elevated MFT tests on the final code, with the new `live_index_follows_the_journal`: `cargo test --test mft -- --ignored --test-threads=1`. Not run in the GUI session (shell not elevated). One earlier non-elevated run of the ignored tests did not end, and its process was stopped by hand. The cause is not known.
+- [ ] Run the elevated MFT tests on the final code: `cargo test --test mft -- --ignored --test-threads=1`. The last run was before commits `18233e7`..`9c82b24` (glob detection, bare drive, timing line, grouped `-l`; `app.rs` `search_mft` changed) and before the GUI session, which added `live_index_follows_the_journal`. The GUI session shell was not elevated.
+- [ ] Find why a non-elevated run of the ignored MFT tests did not end (20+ minutes, stopped by hand). The tests must fail fast without elevation.
+- [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
 - [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted.
 - [ ] Check by hand: the quick launcher (Ctrl+Alt+Space, also in an elevated process), the tray menu, hide to the tray and show again, the wake-up of a hidden window, the launcher position and focus. Not seen on screen.
-- [ ] Compare the results screen and the launcher with `docs/gui/signal-brutalist.png`. Only the start screen was seen.
+- [ ] Compare the launcher and the MFT-mode results screen with `docs/gui/signal-brutalist.png`. The start screen and a walk-mode results screen were seen, and they are close to the mockup.
+- [ ] Review the last style round (`gui/src/theme.rs`, `widgets.rs`, `view.rs`, in commit `d2843f5`). It came after the refuter pass, so no refuter read it.
 - [ ] Run `shell_reveal` with unusual names and the UAC-refused message against the real shell.
 - [ ] Let the user cancel a running index load (a new scope waits for it now).
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
 - [ ] Add an application icon and a version resource to `lsplus-gui.exe`.
-- [ ] Decide push and merge order: `feat/lsplus-gui` depends on the unmerged `feat/lsplus-cli`.
-- [ ] Rerun the elevated MFT tests on the final code: `cargo test --test mft -- --ignored --test-threads=1`. The last run was before commits `18233e7`..`9c82b24` (glob detection, bare drive, timing line, grouped `-l`). The grouped `-l` change touched `app.rs` `search_mft`.
+- [ ] Decide if the GUI additions stay: the `lsplus-gui [PATH] [PATTERN]` start arguments, no search for an empty query, the 1,000,000-row and 100,000-sort limits. The user did not ask for them.
 - [ ] Check by hand in a real terminal: the `lsplus: N matches in T` stderr line and the live flush of `-l`. The refuter's shell had no console, so it checked these only by reading the code.
 - [ ] Run the walk with an unreadable subdirectory (non-elevated, for example `C:\Windows\System32\config` below the PATH). Expect one stderr line for each such directory, with the path and the Win32 code. Only code-traced so far.
-- [ ] Decide push and merge: branch `feat/lsplus-cli` (from `dev`) is not pushed. Each commit before `cb3b562` does not build alone; squash on merge if that matters.
+- [ ] Decide push and merge. No branch is pushed. `feat/lsplus-gui` depends on the unmerged `feat/lsplus-cli` (from `dev`), so merge the CLI branch first. Commits that do not build alone: each commit before `cb3b562`, and `d3b1f57` (its `windows` features are in `d2843f5`). Squash on merge if that matters.
 - [ ] Add a `MetadataSource` that parses `$MFT` records (`$STANDARD_INFORMATION`, `$DATA`), so that `-l`, `--json` and size/time filters do not open each file (`src/ntfs/meta.rs` trait).
 - [ ] Show all names of a hard-linked file (needs `$FILE_NAME` attributes from a `$MFT` parser).
 - [ ] Measure the cold enumeration on an SSD volume with 1-2 M entries and add the numbers to README "Benchmarks". The only numbers are from `D:` (5.7 M entries, 6.2 GB MFT, disk-bound).
@@ -34,6 +36,8 @@
 - Library: `ItemSink`, `compile_pattern`, `Matcher::find`, `src/search.rs`, `cache::LiveIndex`, and the Win32 helpers in `src/ntfs/sys.rs` (`is_elevated`, `restart_elevated`, `shell_open`, `shell_reveal`, `fixed_drives`). The root `Cargo.toml` is now a workspace; `thiserror` moved to `=2.0.18`.
 - GUI crate `gui/` (`lsplus-gui`): engine worker thread, window-free `session` logic, results table, quick launcher, tray, `gui.json` config. Details are in `docs/design.md`.
 - Review: library had one major finding (a half-updated index after a failed refresh), fixed. GUI had a blocker (an old entry number stayed as the scope after a refresh) and defects (Enter opened a row of an older query), fixed. Three refuter rounds for the GUI.
+- Style round after the review: the first window had round corners and a grey table. The cause was the dark system theme; see "Theme" in `docs/design.md`. Start arguments (`lsplus-gui [PATH] [PATTERN]`) were added so that a screen capture needs no key input.
+- Gotchas: the dev shell was not elevated (the old rule said it was). Editor diagnostics were stale several times; trust `cargo clippy`. A window capture can show the lock screen or take a key press from the user.
 - Final checks: lint clean; 95 library unit tests, 21 walk tests, 100 GUI tests. The shell was not elevated, so the MFT tests and the manual GUI checks did not run (see the open TODOs).
 
 ### 2026-12-14 — lsplus built from spec; glob detection, bare drive, timing line, grouped -l
