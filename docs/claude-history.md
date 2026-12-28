@@ -26,7 +26,7 @@
 - [x] Add an application icon and a version resource to `lsplus-gui.exe`. Done on `feat/app-icon`: the two binaries get `assets/lsplus.ico` and the version data from `build.rs` (`winresource`), the window and the tray use `gui/assets/icon-32.rgba`, and the mark in the title bar and the launcher uses `gui/assets/icon-64.rgba`.
 - [ ] Check the tray icon at a display scale above 100 %. It has only 32 pixels, so Windows scales it.
 - [x] Make the first GitHub release. Done: `v0.1.0` at https://github.com/fbanyai/lsplus/releases/tag/v0.1.0, made by the release workflow. Note for a later CI failure: the runner has a newer clippy than the local one and a %TEMP% with a short (8.3) name.
-- [ ] Add a download step for the release zip file to the "Installation" section of `README.md`. It names only `cargo install` now.
+- [x] Add a download step for the release zip file to the "Installation" section of `README.md`. Done.
 - [ ] Decide if the GUI additions stay: the `lsplus-gui [PATH] [PATTERN]` start arguments, no search for an empty query, the 1,000,000-row and 100,000-sort limits. The user did not ask for them.
 - [ ] Check by hand in a real terminal: the `lsplus: N matches in T` stderr line and the live flush of `-l`. The refuter's shell had no console, so it checked these only by reading the code.
 - [ ] Run the walk with an unreadable subdirectory (non-elevated, for example `C:\Windows\System32\config` below the PATH). Expect one stderr line for each such directory, with the path and the Win32 code. Only code-traced so far.

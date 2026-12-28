@@ -70,6 +70,16 @@ lsplus fills the gap with a small set of functions:
 
 ## Installation
 
+### Download
+
+1. Open the [latest release](https://github.com/fbanyai/lsplus/releases/latest).
+2. Download `lsplus-<version>-windows-x64.zip`.
+3. Extract `lsplus.exe` and `lsplus-gui.exe` to one folder that is on the PATH.
+
+The binaries have no code signature, so Windows SmartScreen can show a warning on the first start.
+
+### Build from source
+
 Requirements:
 
 - Windows 10/11 or Windows Server 2019 and later, x86_64.
