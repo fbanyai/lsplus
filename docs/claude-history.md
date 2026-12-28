@@ -14,7 +14,7 @@
 - [ ] Run `shell_reveal` with unusual names and the UAC-refused message against the real shell.
 - [ ] Check the GUI row actions by hand: double-click on the Path column, "Open folder", "Search in this folder", "Move to..." and "Delete" (walk mode and MFT mode; the row must go away after the operation).
 - [ ] Check Delete on a drive with no Recycle Bin (network or removable): Windows must warn before a permanent delete. Not tested, because the test deletes for real.
-- [ ] Decide the `lsplus --gui` option. The code is in the work tree, not committed (`src/cli.rs`, `src/main.rs`, `tests/cli.rs`). It failed the refuter two times: with a pipe (`lsplus --gui x | more`), the reader blocks until the GUI closes, because the GUI process inherits the pipe handle. Proposed fix: start the GUI with `ShellExecuteW` (`shell_execute` in `src/ntfs/sys.rs`).
+- [ ] Check `lsplus --gui C:\ *.log` by hand with the release binaries: the window opens with that scope and pattern, and the prompt returns immediately.
 - [ ] Let the user cancel a running index load (a new scope waits for it now).
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
 - [ ] Add an application icon and a version resource to `lsplus-gui.exe`.
@@ -38,7 +38,7 @@
 - `3ba9518`: `build.ps1` builds the release binaries and copies them to `D:\Tools\lsplus` (`-Dest` changes the folder). Cargo has no after-build event.
 - GUI row actions: see "Move and delete" in `docs/design.md`. User decision: Delete goes to the Recycle Bin only, after a confirmation. The rule "never write to the scanned volume" now has this one exception (`CLAUDE.md`).
 - Review: the refuter failed the first round. Blocker: a name that ends with a dot or a space made the shell act on a different entry. Major: the context menu used the row index of the click, not the entry that the menu opened on. Minor: U+FFFD display paths, and no journal refresh inside 2 s. All fixed; the second round passed.
-- `lsplus --gui`: not committed, see the open TODOs.
+- `lsplus --gui [PATH] [PATTERN]`: starts `lsplus-gui.exe` from the folder of `lsplus.exe`. The first version used `Command` and failed the refuter two times (a pipe reader waited for the GUI). The user picked the `ShellExecuteW` start (`sys::start_program`); that version passed. See "`lsplus --gui`" in `docs/design.md`.
 
 ### 2026-12-15 - GUI crate (egui, Signal Brutalist), structured library API
 

@@ -201,6 +201,7 @@ Dec 12 09:34 3000 main.rs
 | `--stats`                       | Engine, entries scanned, matches, time per phase and peak memory, on stderr                          |
 | `--require-mft`                 | Fail when the MFT engine is not available                                                            |
 | `--cache`                       | Use the on-disk index (see [Cache](#cache))                                                          |
+| `--gui`                         | Open the GUI with `PATH` and `PATTERN` (see [GUI](#gui)); other options are not used                 |
 
 Notes:
 
@@ -260,6 +261,8 @@ target\release\lsplus-gui.exe [PATH] [PATTERN]
 ```
 
 `PATH` and `PATTERN` follow the same one-argument rule as the CLI. `PATH` is the scope for that run only.
+
+`lsplus --gui [PATH] [PATTERN]` starts `lsplus-gui.exe` from the folder of `lsplus.exe` and returns immediately. The two files must be in the same folder. If Windows marked a downloaded `lsplus-gui.exe` as blocked, it can show a security question first.
 
 ### Engines
 
