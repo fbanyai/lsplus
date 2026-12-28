@@ -35,8 +35,25 @@ lsplus: 3 matches in 1.87s
 
 The last line goes to stderr, and only when stdout is a terminal.
 
+## Why lsplus
+
+Windows already has tools that find files. Each one leaves a gap:
+
+- **Windows Search**: it is fast only in the indexed locations. Out of them, it reads each folder, and that is slow. Its index service runs in the background all the time.
+- **PowerShell `ls`**: it is an alias of `Get-ChildItem`. Its options (`-Recurse`, `-Force`, `-Filter`) are different from the options of the Unix `ls`, and a recursive search walks each directory.
+- **WizTree**: it reads the MFT and it is very fast, but it is a disk space analyser. Its purpose is to show what fills a drive, not to find a file by name. It is free for personal use only.
+- **UltraSearch**: it reads the MFT too. The free edition is for home use only. Use at work needs the paid Professional edition, which has many more functions than a name search needs.
+- **Everything**: it is fast and free. It keeps a program in memory with an index of each volume, and its command-line tool (`es.exe`) needs that program.
+
+lsplus fills the gap with a small set of functions:
+
+- One open source binary (MIT) for the command line, with no installer, no service and no background index.
+- Short options in the Unix style (`-l`, `-r`, `-a`), and output that scripts can read.
+- An optional window (`lsplus-gui`) that does the same search and no more.
+
 ## Contents
 
+- [Why lsplus](#why-lsplus)
 - [Installation](#installation)
 - [Usage](#usage)
 - [Long format](#long-format)
