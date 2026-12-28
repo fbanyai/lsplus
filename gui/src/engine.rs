@@ -3,6 +3,9 @@
 //! The UI sends `Request`s and reads `Event`s. It never waits for the worker. Entry numbers
 //! of the index stay inside the worker and are dropped at each journal refresh. One worker
 //! serves the whole run, so at most one index load runs at a time.
+//!
+//! While a load scans the volume, the worker still reads its requests: the latest search runs on
+//! the entries so far (`LiveRows`). The same search runs again on the complete index.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -19,8 +22,10 @@ use lsplus::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSour
 use lsplus::ntfs::sys::is_elevated;
 use lsplus::ntfs::volume::{self, strip_verbatim, Volume, VolumeInfo};
 use lsplus::index::{Index, PathResolver};
-use lsplus::output::Item;
+use lsplus::live::LiveSearch;
+use lsplus::output::{join_display, Item, ItemSink};
 use lsplus::walk;
+use rayon::prelude::*;
 
 use crate::mft::{self, ScopeTracker};
 use crate::results::{cap_results, sort_allowed, Sort, RESULT_CAP};
@@ -28,6 +33,10 @@ use crate::walk_sink::WalkSink;
 
 /// The journal is applied before a search when the last refresh is older than this.
 const REFRESH_AFTER: Duration = Duration::from_secs(2);
+
+/// Rows that a search shows while the index loads. Each row needs its size and time from the
+/// volume, which slows the load. The count has no limit.
+const LIVE_ROW_CAP: usize = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -82,7 +91,7 @@ pub enum Event {
     /// MFT mode: the same matches in a new order.
     Sorted { gen: u64, view: u64, skipped: bool },
     Rows { view: u64, rows: Vec<(usize, Item)> },
-    /// Walk mode: results that arrived.
+    /// Results that arrived: from the walk, or from a search while the index loads.
     WalkItems { gen: u64, items: Vec<Item>, total: u64 },
     /// Walk mode: the walk ended.
     WalkDone { gen: u64, total: u64, scanned: u64, elapsed: Duration, unreadable: usize, error: Option<String> },
@@ -163,12 +172,112 @@ struct Mft {
     last_refresh: Option<Instant>,
 }
 
-fn open_mft(root: &Path) -> anyhow::Result<Mft> {
+type LiveSink<'a> = WalkSink<Box<dyn FnMut(Vec<Item>, u64) + 'a>>;
+
+/// The search that runs while the index loads.
+struct LiveRun<'a> {
+    gen: u64,
+    filter: Arc<Filter>,
+    search: LiveSearch,
+    sink: LiveSink<'a>,
+}
+
+/// Runs the latest waiting search on the growing index.
+struct LiveRows<'a> {
+    scope_frn: u64,
+    base: String,
+    meta: &'a dyn MetadataSource,
+    emit: &'a dyn Fn(Event),
+    run: Option<LiveRun<'a>>,
+}
+
+impl<'a> LiveRows<'a> {
+    fn new(scope_frn: u64, base: String, meta: &'a dyn MetadataSource, emit: &'a dyn Fn(Event)) -> Self {
+        Self { scope_frn, base, meta, emit, run: None }
+    }
+
+    /// Handles the entries that are new in `index`. The requests stay in `queue`, so that the
+    /// search runs again on the complete index.
+    fn observe(&mut self, index: &Index, queue: &VecDeque<Request>) {
+        let Some((gen, filter, cancel)) = live_request(queue) else {
+            self.run = None;
+            return;
+        };
+        if self.run.as_ref().map(|r| r.gen) != Some(gen) {
+            let emit = self.emit;
+            let send = Box::new(move |items, total| emit(Event::WalkItems { gen, items, total }));
+            self.run = Some(LiveRun {
+                gen,
+                filter: filter.clone(),
+                search: LiveSearch::new(self.scope_frn, self.base.clone()),
+                sink: WalkSink::new(cancel.clone(), LIVE_ROW_CAP, send),
+            });
+        }
+        if let Some(run) = &mut self.run {
+            run.step(index, &self.base, self.meta);
+        }
+    }
+}
+
+impl LiveRun<'_> {
+    fn step(&mut self, index: &Index, base: &str, meta: &dyn MetadataSource) {
+        let Self { filter, search, sink, .. } = self;
+        let mut batch = Vec::new();
+        search.advance(index, filter, &mut |i, rel| {
+            batch.push((Item::new(join_display(base, rel), index.attrs(i), None), index.frn(i)));
+            if batch.len() >= mft::META_BATCH {
+                send_live(&mut batch, filter, meta, sink);
+            }
+            sink.wants_more()
+        });
+        send_live(&mut batch, filter, meta, sink);
+        // The sink of the UI has no I/O that can fail.
+        let _ = sink.idle();
+    }
+}
+
+/// Reads the metadata of `batch` when a row or the filter needs it, and sends the matches on.
+fn send_live(batch: &mut Vec<(Item, u64)>, filter: &Filter, meta: &dyn MetadataSource, sink: &mut LiveSink<'_>) {
+    let metas: Vec<Option<FileMeta>> = if filter.needs_meta() || sink.keeps_rows() {
+        batch.par_iter().map(|(_, frn)| meta.fetch(*frn)).collect()
+    } else {
+        vec![None; batch.len()]
+    };
+    for ((mut item, _), meta) in batch.drain(..).zip(metas) {
+        if !sink.wants_more() {
+            break;
+        }
+        if filter.match_meta(item.attrs, meta) {
+            item.meta = meta;
+            let _ = sink.push(item);
+        }
+    }
+}
+
+/// The search to run while the index loads: the last one that is not cancelled. A newer scope
+/// in the queue means that the searches are not for the index that loads now.
+fn live_request(queue: &VecDeque<Request>) -> Option<(u64, &Arc<Filter>, &Arc<AtomicBool>)> {
+    if scope_superseded(queue) {
+        return None;
+    }
+    queue.iter().rev().find_map(|r| match r {
+        Request::Search { gen, filter, cancel, .. } if !cancel.load(Ordering::Relaxed) => Some((*gen, filter, cancel)),
+        _ => None,
+    })
+}
+
+fn open_mft(root: &Path, requests: &Receiver<Request>, queue: &mut VecDeque<Request>, emit: &dyn Fn(Event)) -> anyhow::Result<Mft> {
     let info = volume::locate(root)?;
     let vol = Volume::open(info)?;
-    let (live, _outcome, _times) = LiveIndex::open(&vol)?;
     let meta = OpenByIdSource::new(&vol.info().root)?;
-    let mut scope = ScopeTracker::new(file_id_of_path(root)?);
+    let frn = file_id_of_path(root)?;
+    let mut rows = LiveRows::new(frn, strip_verbatim(&root.to_string_lossy()).to_string(), &meta, emit);
+    let (live, _outcome, _times) = LiveIndex::open_live(&vol, &mut |index| {
+        queue.extend(requests.try_iter());
+        rows.observe(index, queue);
+    })?;
+    drop(rows);
+    let mut scope = ScopeTracker::new(frn);
     scope.resolve(live.index())?;
     Ok(Mft { vol, live, meta, scope, list: MatchList::default(), last_refresh: Some(Instant::now()) })
 }
@@ -244,7 +353,14 @@ fn notice(emit: &dyn Fn(Event), text: impl Into<String>, error: bool) {
     emit(Event::Notice { text: text.into(), error });
 }
 
-fn switch_scope(backend: &mut Option<Backend>, scope_id: u64, path: &Path, emit: &dyn Fn(Event)) {
+fn switch_scope(
+    backend: &mut Option<Backend>,
+    scope_id: u64,
+    path: &Path,
+    requests: &Receiver<Request>,
+    queue: &mut VecDeque<Request>,
+    emit: &dyn Fn(Event),
+) {
     let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if is_elevated() {
         if let Some(Backend::Mft(m)) = backend {
@@ -256,7 +372,7 @@ fn switch_scope(backend: &mut Option<Backend>, scope_id: u64, path: &Path, emit:
         }
         // Free the old index before the new one loads.
         *backend = None;
-        match open_mft(&root) {
+        match open_mft(&root, requests, queue, emit) {
             Ok(m) => {
                 let entries = m.live.index().live_count() as u64;
                 let journal_active = m.live.journal_active();
@@ -290,7 +406,7 @@ fn run(requests: &Receiver<Request>, emit: &dyn Fn(Event)) {
             (Request::SetScope { scope_id, path }, backend) => {
                 // The last request wins: an older one that is still waiting is skipped.
                 if !scope_superseded(&queue) {
-                    switch_scope(backend, scope_id, &path, emit);
+                    switch_scope(backend, scope_id, &path, requests, &mut queue, emit);
                 }
             }
             (Request::Search { gen, filter, cancel, sort }, Some(Backend::Mft(m))) => {
@@ -597,6 +713,77 @@ mod tests {
 
     fn rows_request() -> Request {
         Request::Rows { view: 1, indices: vec![0] }
+    }
+
+    fn search_request(gen: u64, pattern: &str, cancelled: bool) -> Request {
+        let filter = Filter { matcher: compile_pattern(Some(pattern), false, false, false).unwrap(), ..filter() };
+        Request::Search { gen, filter: Arc::new(filter), sort: None, cancel: Arc::new(AtomicBool::new(cancelled)) }
+    }
+
+    #[test]
+    fn the_live_search_is_the_last_one_that_is_not_cancelled_and_for_this_scope() {
+        let gen = |queue: &VecDeque<Request>| live_request(queue).map(|(gen, ..)| gen);
+        assert_eq!(gen(&VecDeque::new()), None);
+        let mut queue = VecDeque::from([search_request(1, "a", true), search_request(2, "b", false), Request::DiskChanged]);
+        assert_eq!(gen(&queue), Some(2));
+        queue.push_back(search_request(3, "c", true));
+        assert_eq!(gen(&queue), Some(2), "a cancelled search does not run");
+        queue.push_back(set_scope(9));
+        queue.push_back(search_request(4, "d", false));
+        assert_eq!(gen(&queue), None, "search 4 is for another folder than the index that loads");
+    }
+
+    /// The rows and the last count of each search generation.
+    fn live_items(events: &std::cell::RefCell<Vec<Event>>) -> Vec<(u64, Vec<String>, u64)> {
+        let mut out: Vec<(u64, Vec<String>, u64)> = Vec::new();
+        for event in events.borrow().iter() {
+            let Event::WalkItems { gen, items, total } = event else {
+                panic!("unexpected event {event:?}");
+            };
+            if out.last().map(|(g, ..)| g) != Some(gen) {
+                out.push((*gen, Vec::new(), 0));
+            }
+            let last = out.last_mut().unwrap();
+            last.1.extend(items.iter().map(|it| it.path.clone()));
+            last.2 = *total;
+        }
+        out
+    }
+
+    #[test]
+    fn a_search_shows_rows_during_the_load_and_a_new_one_starts_from_the_first_entry() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        let mut rows = LiveRows::new(frn(10), r"C:\docs".to_string(), &NoMeta, &emit);
+        let index = index_with_docs();
+        let mut queue = VecDeque::new();
+        rows.observe(&index, &queue);
+        assert!(events.borrow().is_empty(), "no search waits");
+
+        queue.push_back(search_request(1, "", false));
+        rows.observe(&index, &queue);
+        rows.observe(&index, &queue);
+        let all = live_items(&events);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].1.len() as u64, all[0].2, "no entry comes two times");
+        assert!(!all[0].1.is_empty() && all[0].1.iter().all(|p| p.starts_with(r"C:\docs\")), "{all:?}");
+        assert_eq!(queue.len(), 1, "the search stays in the queue for the complete index");
+
+        events.borrow_mut().clear();
+        queue.push_back(search_request(2, "", false));
+        rows.observe(&index, &queue);
+        assert_eq!(live_items(&events), [(2, all[0].1.clone(), all[0].2)]);
+    }
+
+    #[test]
+    fn a_size_filter_applies_to_the_rows_of_the_load() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        let mut rows = LiveRows::new(frn(10), r"C:\docs".to_string(), &NoMeta, &emit);
+        let sized = Filter { size: Some(lsplus::filter::SizeFilter::AtLeast(1)), ..filter() };
+        let request = Request::Search { gen: 1, filter: Arc::new(sized), sort: None, cancel: Arc::new(AtomicBool::new(false)) };
+        rows.observe(&index_with_docs(), &VecDeque::from([request]));
+        assert!(events.borrow().is_empty(), "an entry without metadata does not pass");
     }
 
     #[test]

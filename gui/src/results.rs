@@ -100,7 +100,7 @@ impl Results {
         *self = Self::default();
     }
 
-    /// Starts a walk result set. Items arrive with `push_items`.
+    /// Starts a result set of a walk or of a running index load. Items arrive with `push_items`.
     pub fn begin_walk(&mut self) {
         self.clear();
         self.walk = true;
@@ -125,6 +125,11 @@ impl Results {
 
     pub fn is_sorting(&self) -> bool {
         self.sorting
+    }
+
+    /// `true` when the rows came in as items: from a walk, or from a running index load.
+    pub fn holds_items(&self) -> bool {
+        self.walk
     }
 
     /// The position of the item with this path (walk mode).
