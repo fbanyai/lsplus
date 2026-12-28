@@ -877,7 +877,7 @@ mod tests {
         run_jobs(&mut s);
         let at = |i: usize| s.results.get(i).map(|it| it.path.clone());
         assert_eq!(at(0).as_deref(), Some(r"C:\a\alpha.txt"));
-        assert_eq!(s.selected.and_then(&at).as_deref(), Some(r"C:\b\beta.txt"), "still beta.txt");
+        assert_eq!(s.selected.and_then(at).as_deref(), Some(r"C:\b\beta.txt"), "still beta.txt");
         assert_eq!(at(s.launcher_sel).as_deref(), Some(r"C:\c\gamma.txt"), "still gamma.txt");
     }
 
