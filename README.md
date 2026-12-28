@@ -424,11 +424,11 @@ GitHub Actions runs the lint and the tests on each push to `dev` and `main` and 
 To publish a release, push a version tag that agrees with the version in the two `Cargo.toml` files:
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-The release workflow (`.github/workflows/release.yml`) runs the checks, builds the two binaries, and attaches `lsplus-v0.1.0-windows-x64.zip` to a new GitHub release. The binaries have no code signature, so Windows SmartScreen can show a warning.
+The release workflow (`.github/workflows/release.yml`) runs the checks, builds the two binaries, and attaches `lsplus-v0.2.0-windows-x64.zip` to a new GitHub release. The binaries have no code signature, so Windows SmartScreen can show a warning.
 
 ## Benchmarks
 
