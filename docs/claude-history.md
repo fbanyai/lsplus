@@ -50,7 +50,7 @@
 - `a74bf87` "feat: show matches while the volume scan runs" and `b4586b3` "feat(gui): show matches while the index loads". See "Live results" in `docs/design.md`.
 - The orchestrator wrote the first version directly, although the change was large. The user asked about the agent rules and then had three rules added to the global `CLAUDE.md`.
 - Review: round 1 failed with four major findings and one minor finding (select all above the limit stayed on; rows of an old query stayed selected; the launcher opened a different entry than the highlighted one; `-l` without `-r` printed parts with no header; the launcher cursor was not reset). `senior-engineer` fixed them, and the recheck passed.
-- Checks: 245,139 random cases gave the same set as the search on the complete index; 327 tests pass. The elevated tests did not run, and the GUI was not seen on screen.
+- Checks: 245,139 random cases gave the same set as the search on the complete index; 327 tests pass. The 7 elevated MFT tests passed on 2026-12-28 (475 s, run by the user). The GUI was not seen on screen.
 
 ### 2026-12-28 (4) - Licence, CI and release workflows, rationale, logo and icons, first release
 
