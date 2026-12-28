@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use eframe::egui::{
-    self, text::LayoutJob, Align, Color32, CursorIcon, FontId, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
-    Shape, Stroke, TextFormat, Ui,
+    self, text::LayoutJob, Align, Color32, ColorImage, CursorIcon, FontId, Frame, Margin, Painter, Pos2, Rect, Response,
+    RichText, Sense, Shape, Stroke, TextFormat, TextureHandle, TextureOptions, Ui,
 };
 use lsplus::filter::{entry_type, extension, EntryType};
 
@@ -27,12 +27,30 @@ pub fn semibold(text: impl Into<String>, size: f32, color: Color32) -> RichText 
     RichText::new(text).font(FontId::new(size, semibold_family())).color(color)
 }
 
-/// The app mark (a blue rounded square with a magnifier) and the `lsplus` name.
+/// The lsplus logo as RGBA pixels, larger than the mark so that it stays sharp on a scaled
+/// display. `docs/logo/logo.png` is the source of the file.
+const MARK_PIXELS: &[u8] = include_bytes!("../assets/icon-64.rgba");
+const MARK_PIXEL_SIZE: usize = 64;
+
+/// The texture of the logo. The context keeps it after the first call.
+fn mark_texture(ctx: &egui::Context) -> TextureHandle {
+    let id = egui::Id::unique("lsplus_mark");
+    if let Some(texture) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
+        return texture;
+    }
+    let image = ColorImage::from_rgba_unmultiplied([MARK_PIXEL_SIZE, MARK_PIXEL_SIZE], MARK_PIXELS);
+    let texture = ctx.load_texture("lsplus mark", image, TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
+/// The app mark (the lsplus logo) and the `lsplus` name.
 pub fn wordmark(ui: &mut Ui, mark_size: f32, text_size: f32) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(mark_size, mark_size), Sense::hover());
-        ui.painter().rect_filled(rect, BUTTON_RADIUS + 1, ACCENT);
-        paint_magnifier(ui.painter(), rect.shrink(mark_size * 0.22), WHITE);
+        let texture = mark_texture(ui.ctx());
+        let all = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        ui.painter().image(texture.id(), rect, all, Color32::WHITE);
         ui.label(semibold("lsplus", text_size, TEXT));
     });
 }
@@ -265,6 +283,14 @@ pub fn highlight_job(text: &str, hit: Option<Range<usize>>, font: &FontId, color
 mod tests {
     use super::*;
     use lsplus::index::attr;
+
+    #[test]
+    fn the_mark_file_has_the_size_of_the_texture_and_cut_corners() {
+        assert_eq!(MARK_PIXELS.len(), MARK_PIXEL_SIZE * MARK_PIXEL_SIZE * 4);
+        assert_eq!(MARK_PIXELS[3], 0, "the first corner is transparent");
+        let center = (MARK_PIXEL_SIZE / 2 * MARK_PIXEL_SIZE + 2) * 4;
+        assert_eq!(MARK_PIXELS[center + 3], 255, "the left edge of the tile is opaque");
+    }
 
     fn parts(text: &str, hit: Option<Range<usize>>) -> Vec<(&str, bool)> {
         segments(text, hit).into_iter().map(|s| (s.text, s.hit)).collect()
