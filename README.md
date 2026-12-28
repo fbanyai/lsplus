@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo/logo.png" alt="The lsplus logo: the letters ls in white with an orange plus sign on a blue tile" width="128">
+</p>
+
 # lsplus
 
 A fast `ls` and `find` for Windows. With administrator rights, it reads the NTFS metadata directly, so it searches a whole volume without walking the directories.
