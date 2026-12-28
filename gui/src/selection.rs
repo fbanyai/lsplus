@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use lsplus::filter::{entry_type, EntryType};
+use lsplus::ntfs::meta::volume_serial_of_path;
 use lsplus::ntfs::sys::file_op_supported;
 use lsplus::ntfs::volume::strip_verbatim;
 use lsplus::output::{human_size, Item};
@@ -262,10 +263,18 @@ impl Plan {
         // A mapped drive, a `subst` drive or a link gives a target a different text from the
         // real destination. So the real folder of each target is compared too.
         let parts = components(&real).ok_or_else(|| format!("Cannot use the destination {}", dest.display()))?;
+        let serial = |path: &str| volume_serial_of_path(Path::new(path)).map_err(|e| e.to_string());
         for target in &self.targets {
             let real_target = real_path(target).map_err(|e| format!("Cannot resolve the entry {}: {e}", target.display()))?;
             if components(&real_target).is_some_and(|t| parts.starts_with(&t)) {
                 return Err("The destination is one of the entries to move, or inside one".to_string());
+            }
+            if same_volume_by_another_root(&real, &real_target, &serial)? {
+                return Err(format!(
+                    "The destination and {} are on the same disk through different paths (for example a network share of a local folder). \
+                     Use the same drive or share for both, or move the entry in Explorer.",
+                    target.display()
+                ));
             }
         }
         Ok(PathBuf::from(real))
@@ -290,6 +299,24 @@ fn plain_path(path: &str) -> String {
         Some(rest) => format!(r"\\{rest}"),
         None => strip_verbatim(path).to_string(),
     }
+}
+
+/// The drive or the share of a plain path, in lower case: `c:` or `\\srv\share`.
+fn path_root(path: &str) -> Option<String> {
+    match Path::new(path).components().next() {
+        Some(std::path::Component::Prefix(prefix)) => Some(prefix.as_os_str().to_string_lossy().to_lowercase()),
+        _ => None,
+    }
+}
+
+/// `true` when two real paths have different roots but are on one volume. Windows does not
+/// resolve a network share to its local disk, so the path texts cannot show then if `dest` is
+/// inside `target`. With the same root, the text compare is sufficient and no volume is read.
+fn same_volume_by_another_root(dest: &str, target: &str, serial: &dyn Fn(&str) -> Result<u32, String>) -> Result<bool, String> {
+    if path_root(dest).is_some_and(|root| Some(root) == path_root(target)) {
+        return Ok(false);
+    }
+    Ok(serial(dest)? == serial(target)?)
 }
 
 /// The real path of `path`, with links and drive mappings followed, in the plain form.
@@ -326,6 +353,49 @@ mod tests {
         assert!(plan.resolve_destination(&real.join("other"), &r).unwrap_err().contains("Cannot resolve the entry"));
 
         std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn one_volume_through_two_roots_is_found_by_its_serial() {
+        let serial = |path: &str| -> Result<u32, String> {
+            match path {
+                p if p.starts_with(r"D:\") || p.starts_with(r"\\thispc\data") => Ok(7),
+                p if p.starts_with(r"E:\") || p.starts_with(r"\\nas\") => Ok(9),
+                _ => Err(format!("no volume for {p}", p = path)),
+            }
+        };
+        let no_read = |path: &str| -> Result<u32, String> { panic!("the same root needs no volume read: {path}") };
+        // A share of a local folder: the target is above the root of the share.
+        assert_eq!(same_volume_by_another_root(r"\\thispc\data\x", r"D:\stuff", &serial), Ok(true));
+        assert_eq!(same_volume_by_another_root(r"D:\data\proj\sub", r"\\thispc\data\proj", &serial), Ok(true), "the reverse");
+        assert_eq!(same_volume_by_another_root(r"\\nas\b\x", r"\\nas\a\proj", &serial), Ok(true), "two shares of one volume");
+        assert_eq!(same_volume_by_another_root(r"E:\backup", r"D:\data\proj", &serial), Ok(false), "two volumes");
+        assert_eq!(same_volume_by_another_root(r"\\nas\a\x", r"D:\data\proj", &serial), Ok(false));
+        assert_eq!(same_volume_by_another_root(r"D:\backup", r"d:\data\proj", &no_read), Ok(false), "one drive, any case");
+        assert_eq!(same_volume_by_another_root(r"\\NAS\a\x", r"\\nas\A\proj", &no_read), Ok(false), "one share, any case");
+        assert!(same_volume_by_another_root(r"Q:\x", r"D:\data", &serial).is_err(), "an unknown volume is an error");
+        assert!(same_volume_by_another_root(r"D:\x", r"Q:\data", &serial).is_err());
+    }
+
+    /// Needs the administrative share of the temp drive (`\\localhost\C$`). Without it, the
+    /// share cannot be read and the move is refused for that reason: both results refuse.
+    #[test]
+    fn a_destination_on_a_share_of_the_same_disk_is_refused() {
+        let base = std::env::temp_dir().join(format!("lsplus-gui-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(r"proj\sub")).unwrap();
+        let local = real_path(&base).unwrap();
+        let (drive, rest) = local.split_at(1);
+        let share = PathBuf::from(format!(r"\\localhost\{drive}${}", rest.strip_prefix(':').unwrap()));
+        let r = Restricted::new(&[], &[]);
+        let plan = Plan { targets: vec![base.join("proj")], ..Plan::default() };
+        let refused = plan.resolve_destination(&share.join(r"proj\sub"), &r).unwrap_err();
+        if share.is_dir() {
+            assert!(refused.contains("same disk through different paths"), "{refused}");
+        } else {
+            assert!(refused.contains("Cannot resolve the destination"), "{refused}");
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 

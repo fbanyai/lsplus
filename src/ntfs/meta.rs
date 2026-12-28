@@ -143,13 +143,41 @@ impl MetadataSource for OpenByIdSource {
     }
 }
 
-/// Returns the 64-bit file reference number (with sequence number) of `path`.
-pub fn file_id_of_path(path: &Path) -> Result<u64, NtfsError> {
+/// Opens `path` with `FILE_READ_ATTRIBUTES` and reads its handle information. A link is followed.
+fn info_of_path(path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION, NtfsError> {
     let target = path.display().to_string();
     let w = to_wide_nul(path.as_os_str());
     let raw = open_read_attributes(&w).map_err(|e| NtfsError::win32("CreateFileW", &target, &e))?;
     let handle = OwnedHandle::new(raw)
         .ok_or_else(|| NtfsError::Unsupported { target: target.clone(), reason: "invalid file handle" })?;
-    let info = read_info(handle.raw()).map_err(|e| NtfsError::win32("GetFileInformationByHandle", &target, &e))?;
+    read_info(handle.raw()).map_err(|e| NtfsError::win32("GetFileInformationByHandle", &target, &e))
+}
+
+/// Returns the 64-bit file reference number (with sequence number) of `path`.
+pub fn file_id_of_path(path: &Path) -> Result<u64, NtfsError> {
+    let info = info_of_path(path)?;
     Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+}
+
+/// Returns the serial number of the volume that holds `path`. A local path and a network share
+/// of the same disk give the same number.
+pub fn volume_serial_of_path(path: &Path) -> Result<u32, NtfsError> {
+    Ok(info_of_path(path)?.dwVolumeSerialNumber)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_volume_serial_is_the_same_for_two_folders_of_one_volume() {
+        let dir = std::env::temp_dir().join(format!("lsplus-meta-serial-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let serial = volume_serial_of_path(&dir).unwrap();
+        assert_eq!(volume_serial_of_path(&dir.join("a")).unwrap(), serial);
+        assert_eq!(volume_serial_of_path(&dir.join("f.txt")).unwrap(), serial, "a file has the serial of its volume");
+        assert!(volume_serial_of_path(&dir.join("missing")).is_err(), "a missing path is an error, not a serial");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
