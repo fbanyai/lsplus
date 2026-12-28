@@ -37,19 +37,22 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 - MFT enumeration uses `HighUsn = i64::MAX`; a cut-off drops files that change during the scan.
 - A journal `HARD_LINK_CHANGE` record must not be applied by name; resolve the current link via `OpenFileById` (see `cache::resolve_link_changes`).
 - Paths built for Win32 calls need the `\\?\` prefix (long paths, trailing dots).
-- The GUI writes only `%LOCALAPPDATA%\lsplus\gui.json` and the cache file, plus the two row actions above. `gui` has `#![forbid(unsafe_code)]`: put its Win32 calls in `src/ntfs/sys.rs`.
+- The GUI writes only `%LOCALAPPDATA%\lsplus\gui.json`, `gui.lock` and the cache file, plus the two row actions above.
+- Each Move or Delete target goes through `selection::Plan::build`, and each Move destination through `Plan::resolve_destination`. Never call `shell_move` or `shell_recycle` with a path that skipped them: they apply the restricted paths (`gui/src/restricted.rs`).
+- The GUI selection is keyed by path, never by row index: the rows move when the results change.
+- A hand-over message from a later GUI start is untrusted (`gui/src/instance.rs`): it may set only the scope of this run and the query text. `gui` has `#![forbid(unsafe_code)]`: put its Win32 calls in `src/ntfs/sys.rs`.
 - A `LiveIndex` entry number is valid only until the next `refresh`.
 - Integration tests for the walk must force `EngineChoice::Walk`: the dev shell can be elevated (check with `lsplus::ntfs::sys::is_elevated` or `fsutil dirty query C:`), and then `Auto` takes the MFT path. Tests that change the CWD hold `CWD_LOCK`.
 - In auto-glob mode (pattern has `*`/`?`, no `-g`), `[ ] { }` are escaped (`filter::auto_glob`).
 
 ## Detail Docs
 
-| Doc                                                            | When to read                                                                                   |
-| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| [README.md](README.md)                                         | User-facing behavior, options, limits, benchmarks                                              |
-| [docs/claude-history.md](docs/claude-history.md)               | Past sessions, open TODOs, known bugs                                                          |
-| [docs/design.md](docs/design.md)                               | Design decisions and remaining risks, before changing engines, index, cache, output or the GUI |
-| [docs/gui/signal-brutalist.png](docs/gui/signal-brutalist.png) | Visual reference for the GUI identity                                                          |
+| Doc                                                  | When to read                                                                                   |
+| ---------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| [README.md](README.md)                               | User-facing behavior, options, limits, benchmarks                                              |
+| [docs/claude-history.md](docs/claude-history.md)     | Past sessions, open TODOs, known bugs                                                          |
+| [docs/design.md](docs/design.md)                     | Design decisions and remaining risks, before changing engines, index, cache, output or the GUI |
+| [docs/gui/fluent-mica.png](docs/gui/fluent-mica.png) | Visual reference for the GUI identity                                                          |
 
 ## Session Notes
 

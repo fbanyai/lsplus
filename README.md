@@ -252,7 +252,7 @@ For the design decisions and the remaining risks, see [docs/design.md](docs/desi
 
 ## GUI
 
-`lsplus-gui` is a desktop window for the same search. It uses egui, and it needs Rust 1.95 or later. The look is "Signal Brutalist" (reference image: [docs/gui/signal-brutalist.png](docs/gui/signal-brutalist.png)).
+`lsplus-gui` is a desktop window for the same search. It uses egui, and it needs Rust 1.95 or later. The look is "Fluent Mica" (reference image: [docs/gui/fluent-mica.png](docs/gui/fluent-mica.png)). It uses the Segoe UI font of Windows.
 
 ```powershell
 cargo run -p lsplus-gui
@@ -264,6 +264,8 @@ target\release\lsplus-gui.exe [PATH] [PATTERN]
 
 `lsplus --gui [PATH] [PATTERN]` starts `lsplus-gui.exe` from the folder of `lsplus.exe` and returns immediately. The two files must be in the same folder. If Windows marked a downloaded `lsplus-gui.exe` as blocked, it can show a security question first.
 
+Only one GUI runs for each user. A later start shows the window of the first one, gives it `PATH` and `PATTERN`, and exits. `PATH` must be a drive path (`C:\...`) for this; the first window ignores a network path.
+
 ### Engines
 
 - **Elevated, on NTFS**: MFT mode. The index loads one time (from the `--cache` file when it exists). Each change of the query starts a search after about 120 ms. The index follows the USN journal.
@@ -274,13 +276,31 @@ target\release\lsplus-gui.exe [PATH] [PATTERN]
 - Scope menu: the fixed drives, or "Browse folder...". One scope is active at a time.
 - Mode toggle: substring, glob or regex.
 - Filter chips: type, extensions, size (for example `+10M`), newer, older, include hidden, match on full path.
-- Results table: Name (the match is on a yellow highlight), Path, Size, Modified. A match counter and a status bar show the engine, the entries, the matches, the time and messages.
-- Enter or double-click opens the row. Ctrl+Enter shows it in Explorer. A double-click on the Path column opens the folder of the row. Up and Down move the selection.
+- Results table: Name (the match is in blue), Path, Size, Modified. The status bar shows the engine, the entries, the matches, the time and messages.
+- Enter or double-click opens the row. Ctrl+Enter shows it in Explorer. A double-click on the Path column opens the folder of the row. Up and Down move the keyboard row, which has a blue bar at its left.
 - The context menu has Open, Open folder, Reveal in Explorer, Copy path, Search in this folder, Move to... and Delete.
 - "Search in this folder" makes the folder of the row the scope and searches again. A directory row gives the directory itself.
+
+### Selection, Move and Delete
+
+- A click on any part of a row selects it or removes it from the selection. Shift+click adds the rows from the last clicked row to this one. A new search or a new scope clears the selection.
+- A bar shows the selection: the number of entries, the files, the folders, the total size and the number of restricted entries. Its buttons are "Move to...", "Delete" and "Clear".
+- The buttons, and the context menu on a selected row, use all selected entries in one Windows operation. The context menu on a row that is not selected uses only that row.
 - "Move to..." asks for a destination folder. Windows asks before it replaces an entry with the same name.
-- "Delete" asks for a confirmation, then sends the entry to the Recycle Bin. Windows warns when the entry cannot go to the Recycle Bin.
-- Move and Delete refuse a name that ends with a dot or a space, a name that is not valid Unicode, and a path longer than 259 characters. Use Explorer for those.
+- "Delete" asks for one confirmation, then sends the entries to the Recycle Bin. Windows warns when an entry cannot go to the Recycle Bin.
+- An entry inside a selected folder is not a separate job: it goes with its folder.
+- Move and Delete skip a name that ends with a dot or a space, a name that is not valid Unicode, and a path longer than 259 characters. The message after the job gives the count of each skip reason. Use Explorer for those entries.
+
+### Restricted paths
+
+Move and Delete never touch a restricted entry. A batch skips these entries and reports the count. There is no switch for this in the window.
+
+- `restricted_trees` in `gui.json`: each folder in this list is restricted, with all that it contains. Default: the Windows folder, the Program Files folders and `ProgramData`.
+- `restricted_entries` in `gui.json`: only the entry itself is restricted. Default: the `Users` folder and your user folder.
+- A drive root is always restricted.
+- A folder that contains a restricted path is also restricted.
+- A folder inside a restricted tree is not permitted as a Move destination.
+- To permit an entry, remove its path from the list in `gui.json`. An empty list (`[]`) means no restriction of that type.
 
 ### Quick launcher
 
@@ -288,7 +308,7 @@ Press Ctrl+Alt+Space to open a small search box with the first 8 results. Enter 
 
 ### Files and limits
 
-- The GUI writes `%LOCALAPPDATA%\lsplus\gui.json` (scope, mode and hotkey text) and the lsplus cache file. It changes the scanned volume only when you use "Move to..." or "Delete". There is no settings screen: edit `gui.json` to change the hotkey.
+- The GUI writes `%LOCALAPPDATA%\lsplus\gui.json` (scope, mode, hotkey text and the restricted lists), `gui.lock` in the same folder (the lock of the running GUI) and the lsplus cache file. It changes the scanned volume only when you use "Move to..." or "Delete". There is no settings screen: edit `gui.json` to change the hotkey.
 - The table holds the first 1,000,000 matches and shows the full count.
 - A sort by Path, Size or Modified needs 100,000 matches or fewer. A sort by Name has no limit.
 - An empty query starts no search.

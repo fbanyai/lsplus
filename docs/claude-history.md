@@ -9,8 +9,13 @@
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
 - [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted.
 - [ ] Check by hand: the quick launcher (Ctrl+Alt+Space, also in an elevated process), the tray menu, hide to the tray and show again, the wake-up of a hidden window, the launcher position and focus. Not seen on screen.
-- [ ] Compare the launcher and the MFT-mode results screen with `docs/gui/signal-brutalist.png`. The start screen and a walk-mode results screen were seen, and they are close to the mockup.
-- [ ] Review the last style round (`gui/src/theme.rs`, `widgets.rs`, `view.rs`, in commit `d2843f5`). It came after the refuter pass, so no refuter read it.
+- [ ] Compare the Fluent Mica screens with `docs/gui/fluent-mica.png`: a selected row, the summary bar, a message, the dialogs, the quick launcher and the MFT-mode results. Only one walk-mode results screen was seen. Known differences: the selected-row fill has square ends, and the type tiles show text, not icons.
+- [ ] Check the selection and the batch jobs by hand: click and Shift+click, the summary bar, a batch Move and a batch Delete, a batch with restricted entries (the skip count), a restricted single row (Move and Delete disabled with a hover text).
+- [ ] Check the single instance by hand: a second start shows the first window (also from the tray) with the new PATH and PATTERN; "Restart as administrator" leaves one window.
+- [ ] Run a Move to a network folder and from a mapped drive against a real share. Only a junction was used in the tests.
+- [ ] Single instance, minor review findings not fixed: two starts at almost the same moment can give two windows; a later start with a bad argument exits without a message in the first window; "Restart as administrator" does not keep a scope from a later start.
+- [ ] Check a damaged Segoe UI font file (valid tag, bad content): `theme.rs` checks only the tag.
+- [ ] Decide if "select all" is necessary. In MFT mode the rows load on demand, so only loaded rows can be selected.
 - [ ] Run `shell_reveal` with unusual names and the UAC-refused message against the real shell.
 - [ ] Check the GUI row actions by hand: double-click on the Path column, "Open folder", "Search in this folder", "Move to..." and "Delete" (walk mode and MFT mode; the row must go away after the operation).
 - [ ] Check Delete on a drive with no Recycle Bin (network or removable): Windows must warn before a permanent delete. Not tested, because the test deletes for real.
@@ -29,6 +34,7 @@
 ## Known bugs
 
 - A drive-relative PATH such as `C:foo` prints paths as typed (`C:foo\x`). Only a bare `C:` is made absolute. Valid Windows paths, but inconsistent.
+- GUI Move: a folder can move into its own subfolder when one of the two paths goes through a network share of a local folder. Example: `Z:` is mapped to `\\thispc\data`, which is `D:\data`; the target is `D:\data\proj` and the destination is `Z:\proj\sub`. `canonicalize` does not resolve a share to its local disk, so `Plan::resolve_destination` (`gui/src/selection.rs`) sees two different paths. The refuter ran this with `\\localhost\C$`: Windows returned success and put `proj` into `proj\sub\proj`; no file was lost in that run. Two shares that overlap on one server give the same case. Proposed fix: compare the file identity (volume serial number and file ID from `GetFileInformationByHandle`, a new function in `src/ntfs/sys.rs`) of each target with the destination and each parent of the destination.
 
 ## Sessions
 
@@ -39,6 +45,15 @@
 - GUI row actions: see "Move and delete" in `docs/design.md`. User decision: Delete goes to the Recycle Bin only, after a confirmation. The rule "never write to the scanned volume" now has this one exception (`CLAUDE.md`).
 - Review: the refuter failed the first round. Blocker: a name that ends with a dot or a space made the shell act on a different entry. Major: the context menu used the row index of the click, not the entry that the menu opened on. Minor: U+FFFD display paths, and no journal refresh inside 2 s. All fixed; the second round passed.
 - `lsplus --gui [PATH] [PATTERN]`: starts `lsplus-gui.exe` from the folder of `lsplus.exe`. The first version used `Command` and failed the refuter two times (a pipe reader waited for the GUI). The user picked the `ShellExecuteW` start (`sys::start_program`); that version passed. See "`lsplus --gui`" in `docs/design.md`.
+
+### 2026-12-28 (2) - Single instance, multi-select with batch jobs, restricted paths, Fluent Mica theme
+
+- User decisions: the theme follows the reference `docs/gui/fluent-mica.png` (the user gave the image); restricted entries are always blocked, with no switch in the window.
+- Defaults that the orchestrator picked: solid colours (no real Mica backdrop), light theme only; a later start hands over PATH and PATTERN and exits; a click toggles a row, Shift+click selects a range, no new keyboard shortcut; the selection clears on a new result set.
+- `c72efac` single instance (`gui/src/instance.rs`), `8445993` selection, summary, batch jobs and restricted paths (`selection.rs`, `restricted.rs`, `shell_move`/`shell_recycle` take a slice), `a8af343` theme (Segoe UI from the system, Archivo fonts removed), `dddaffc` review fixes. Details: "Selection and batch", "Restricted paths", "Single instance", "Fonts" and "Theme" in `docs/design.md`.
+- Review, single instance and theme: pass, seven minor findings, three fixed (one deadline for a hand-over message, only drive paths from a hand-over, the lost tooltips).
+- Review, batch and restricted: four rounds. Round 1, major: a folder that contains a restricted path was not blocked. Round 2: the junction fix refused each network destination. Round 3: with the network fix, a folder on a mapped or `subst` drive could move into its own subfolder (the targets were text, the destination was resolved). The fix checks the destination as picked and as resolved, and resolves each target. Round 4: that fix holds for mapped drives, `subst` drives, junctions and symlinks, but a network share of a local folder still passes (see "Known bugs"). The user approved rounds 3 and 4; the open route waits for a user decision.
+- The builders ran on three sequential briefs, because the parts share `app.rs` and `view.rs`.
 
 ### 2026-12-15 - GUI crate (egui, Signal Brutalist), structured library API
 
