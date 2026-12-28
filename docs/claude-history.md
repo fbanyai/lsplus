@@ -4,7 +4,6 @@
 
 ## Open TODOs
 
-- [ ] Find why `lsplus -r C:\ "*.md" --stats` took 18.7 s in a terminal, but the same scan with `--count` took 9.5 s. The folder lookups used only 0.15 s. Compare with a run to `$null`: the cause can be the output of 13,708 lines to the terminal during the scan, or the disk.
 - [ ] GUI: the first query late in a slow index load can stop the worker for some seconds (saved-up lookup time, no cancel check without a match). From the code, not seen.
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
 - [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted. Also a search during the index load (no cache file): the user saw the rows arrive at once; still to check: the change to the complete list, the selection kept, Move and Delete disabled.
@@ -52,7 +51,7 @@
 - `senior-engineer` added the folder lookups. See "Live results" in `docs/design.md`.
 - Review: round 1 failed with one finding (after a higher folder changed, later matches still got its old path until the nearest folder was read). It was fixed, and the recheck passed: 60,000 random trees with changes, 40,000 without. 24,292 real folders on `C:` agreed with the directory listing.
 - The MFT tests now fail at once without elevation (`eedeb59`). Before, a test with a second thread did not end.
-- Checks: lint clean, 347 tests pass. Run by the user, elevated: the new test passed (2,431 folders equal to the scan). First `*.md` match on `C:\`: 9.2 s and 1,564,672 entries before, 30 ms and 8,192 entries after. In the GUI, the rows came at once during the load.
+- Checks: lint clean, 347 tests pass. Run by the user, elevated: the new test passed (2,431 folders equal to the scan). First `*.md` match on `C:\`: 9.2 s and 1,564,672 entries before, 30 ms and 8,192 entries after. In the GUI, the rows came at once during the load. The full `*.md` scan took 9.1 s to `$null` and 8.8 s to the terminal, so the terminal output does not slow it. One earlier run took 18.7 s; it did not occur again.
 
 ### 2026-12-28 (5) - Live results in the CLI and the GUI
 
