@@ -81,6 +81,8 @@ pub fn install(ctx: &egui::Context) {
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 5.0);
         style.spacing.interact_size.y = 32.0;
+        // A label is not a text selection: a click or a double-click on a row text goes to the row.
+        style.interaction.selectable_labels = false;
         style.visuals = visuals();
         style.spacing.scroll = egui::style::ScrollStyle::solid();
     });

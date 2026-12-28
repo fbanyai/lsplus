@@ -7,7 +7,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::query::PatternMode;
-use crate::restricted::{default_entries, default_trees, env_var};
+use crate::restricted::{default_entries, default_trees, env_var, first_default_trees};
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
 
@@ -73,7 +73,7 @@ fn load_with(local_app_data: Option<OsString>) -> Loaded {
     let path = path_in(Path::new(&dir));
     let (config, message) = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str(&text) {
-            Ok(config) => (config, None),
+            Ok(config) => (without_first_defaults(config, env_var), None),
             Err(e) => (Config::default(), Some(format!("Settings file is damaged ({e}): using the defaults"))),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -82,6 +82,15 @@ fn load_with(local_app_data: Option<OsString>) -> Loaded {
         Err(e) => (Config::default(), Some(format!("Cannot read the settings file ({e}): using the defaults"))),
     };
     Loaded { config, path: Some(path), message }
+}
+
+/// A file of the first version holds the old default folders, with Program Files. They become
+/// the defaults of this version. A list that the user changed stays as it is.
+fn without_first_defaults(mut config: Config, var: impl Fn(&str) -> Option<String> + Copy) -> Config {
+    if config.restricted_trees == first_default_trees(var) {
+        config.restricted_trees = default_trees(var);
+    }
+    config
 }
 
 impl Config {
@@ -181,6 +190,23 @@ mod tests {
         let config = load_text("restricted-one", r#"{"restricted_trees": ["D:\\Keep"]}"#);
         assert_eq!(config.restricted_trees, [r"D:\Keep"]);
         assert_eq!(config.restricted_entries, default_entries(env_var));
+    }
+
+    #[test]
+    fn the_first_default_folders_become_the_new_defaults_and_a_changed_list_stays() {
+        let var = |n: &str| match n {
+            "SystemRoot" => Some(r"C:\Windows".to_string()),
+            "ProgramFiles" => Some(r"C:\Program Files".to_string()),
+            "ProgramData" => Some(r"C:\ProgramData".to_string()),
+            _ => None,
+        };
+        let with = |trees: &[&str]| Config { restricted_trees: trees.iter().map(|t| t.to_string()).collect(), ..Config::default() };
+        let old = without_first_defaults(with(&[r"C:\Windows", r"C:\Program Files", r"C:\ProgramData"]), var);
+        assert_eq!(old.restricted_trees, [r"C:\Windows", r"C:\ProgramData"]);
+        let changed = with(&[r"C:\Windows", r"C:\Program Files", r"C:\ProgramData", r"D:\Keep"]);
+        assert_eq!(without_first_defaults(changed.clone(), var), changed);
+        let only = with(&[r"C:\Program Files"]);
+        assert_eq!(without_first_defaults(only.clone(), var), only);
     }
 
     #[test]

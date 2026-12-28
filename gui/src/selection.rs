@@ -37,6 +37,8 @@ pub struct Selection {
     members: BTreeMap<String, Member>,
     /// The row where a Shift+click range starts.
     anchor: Option<usize>,
+    /// "Select all" is in effect: each row that the worker sends later joins the selection.
+    all: bool,
 }
 
 impl Selection {
@@ -52,6 +54,18 @@ impl Selection {
     pub fn clear(&mut self) {
         self.members.clear();
         self.anchor = None;
+        self.all = false;
+    }
+
+    /// Starts "select all". The caller adds the rows that are loaded, and the later ones on arrival.
+    pub fn begin_all(&mut self) {
+        self.anchor = None;
+        self.all = true;
+    }
+
+    /// `true` from "select all" until the next click or `clear`.
+    pub fn is_all(&self) -> bool {
+        self.all
     }
 
     /// The rows moved: a row index is no start for a range any more.
@@ -59,21 +73,44 @@ impl Selection {
         self.anchor = None;
     }
 
-    /// A click: the row joins the selection, or leaves it. It becomes the start of a range.
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// A plain click: the row becomes the only member, and the start of a range.
+    pub fn select_only(&mut self, index: usize, item: &Item) {
+        self.all = false;
+        self.members.clear();
+        self.add(item);
+        self.anchor = Some(index);
+    }
+
+    /// The entry joins the selection.
+    pub fn add(&mut self, item: &Item) {
+        self.members.insert(item.path.clone(), Member::of(item));
+    }
+
+    /// A Ctrl+click: the row joins the selection, or leaves it. It becomes the start of a range.
     pub fn toggle(&mut self, index: usize, item: &Item) {
+        self.all = false;
         if self.members.remove(&item.path).is_none() {
             self.members.insert(item.path.clone(), Member::of(item));
         }
         self.anchor = Some(index);
     }
 
-    /// A Shift+click: the rows from the anchor to `index` join the selection. A row that is not
-    /// loaded (`row` gives `None`) is skipped. Without an anchor, only `index` joins.
-    pub fn select_range<'a>(&mut self, index: usize, row: impl Fn(usize) -> Option<&'a Item>) {
+    /// A Shift+click: the rows from the anchor to `index` become the selection. With `keep`
+    /// (Ctrl is down) they join the members that are there. A row that is not loaded (`row`
+    /// gives `None`) is skipped. Without an anchor, the range is only `index`.
+    pub fn select_range<'a>(&mut self, index: usize, keep: bool, row: impl Fn(usize) -> Option<&'a Item>) {
+        self.all = false;
+        if !keep {
+            self.members.clear();
+        }
         let from = self.anchor.unwrap_or(index);
         for i in from.min(index)..=from.max(index) {
             if let Some(item) = row(i) {
-                self.members.insert(item.path.clone(), Member::of(item));
+                self.add(item);
             }
         }
         self.anchor.get_or_insert(index);
@@ -432,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_toggles_a_row_by_path() {
+    fn a_ctrl_click_toggles_a_row_by_path() {
         let rows = rows();
         let mut s = Selection::default();
         let a = rows[0].as_ref().unwrap();
@@ -447,17 +484,19 @@ mod tests {
     }
 
     #[test]
-    fn a_double_click_leaves_the_selection_as_it_was() {
+    fn a_plain_click_leaves_only_that_row() {
         let rows = rows();
-        let b = rows[1].as_ref().unwrap();
+        let get = |i: usize| rows.get(i).and_then(Option::as_ref);
         let mut s = Selection::default();
-        s.toggle(1, b);
-        s.toggle(1, b);
-        assert!(s.is_empty());
         s.toggle(0, rows[0].as_ref().unwrap());
-        s.toggle(1, b);
-        s.toggle(1, b);
-        assert_eq!(paths(&s), [r"C:\d\a.txt"]);
+        s.toggle(1, rows[1].as_ref().unwrap());
+        s.select_only(3, rows[3].as_ref().unwrap());
+        assert_eq!((paths(&s), s.len()), (vec![r"C:\d\sub".to_string()], 1));
+        s.select_only(3, rows[3].as_ref().unwrap());
+        assert_eq!(s.len(), 1, "a second click (a double-click) keeps the row");
+        // The row is the start of the next range.
+        s.select_range(4, false, get);
+        assert_eq!(paths(&s), [r"C:\d\e.txt", r"C:\d\sub"]);
     }
 
     #[test]
@@ -466,13 +505,18 @@ mod tests {
         let get = |i: usize| rows.get(i).and_then(Option::as_ref);
         let mut s = Selection::default();
         s.toggle(0, rows[0].as_ref().unwrap());
-        s.select_range(4, get);
+        s.select_range(4, false, get);
         assert_eq!(paths(&s), [r"C:\d\a.txt", r"C:\d\b.txt", r"C:\d\e.txt", r"C:\d\sub"], "row 2 is not loaded");
-        // A range upwards works too, and it adds to what is there.
+        // A range upwards works too.
         let mut up = Selection::default();
         up.toggle(4, rows[4].as_ref().unwrap());
-        up.select_range(1, get);
+        up.select_range(1, false, get);
         assert_eq!(paths(&up), [r"C:\d\b.txt", r"C:\d\e.txt", r"C:\d\sub"]);
+        // A new range from the same anchor replaces the old one. With `keep`, it adds.
+        up.select_range(3, false, get);
+        assert_eq!(paths(&up), [r"C:\d\e.txt", r"C:\d\sub"]);
+        up.select_range(0, true, get);
+        assert_eq!(up.len(), 4);
     }
 
     #[test]
@@ -480,13 +524,37 @@ mod tests {
         let rows = rows();
         let get = |i: usize| rows.get(i).and_then(Option::as_ref);
         let mut s = Selection::default();
-        s.select_range(1, get);
+        s.select_range(1, false, get);
         assert_eq!(paths(&s), [r"C:\d\b.txt"]);
         let mut forgot = Selection::default();
         forgot.toggle(0, rows[0].as_ref().unwrap());
         forgot.forget_anchor();
-        forgot.select_range(1, get);
+        forgot.select_range(1, true, get);
         assert_eq!(paths(&forgot), [r"C:\d\a.txt", r"C:\d\b.txt"], "the old member stays, no range");
+    }
+
+    #[test]
+    fn select_all_ends_with_the_next_click_or_clear() {
+        let rows = rows();
+        let a = rows[0].as_ref().unwrap();
+        let get = |i: usize| rows.get(i).and_then(Option::as_ref);
+        let mut s = Selection::default();
+        s.toggle(0, a);
+        s.begin_all();
+        s.add(rows[1].as_ref().unwrap());
+        assert!(s.is_all() && s.len() == 2, "the members stay and new ones join");
+        s.select_range(3, true, get);
+        assert!(!s.is_all() && s.len() == 3, "begin_all drops the anchor: the range is one row");
+        for end in 0..4 {
+            s.begin_all();
+            match end {
+                0 => s.toggle(0, a),
+                1 => s.select_only(0, a),
+                2 => s.select_range(0, true, get),
+                _ => s.clear(),
+            }
+            assert!(!s.is_all(), "case {end}");
+        }
     }
 
     #[test]
@@ -497,7 +565,7 @@ mod tests {
         s.toggle(0, rows[0].as_ref().unwrap());
         s.clear();
         assert!(s.is_empty());
-        s.select_range(1, get);
+        s.select_range(1, false, get);
         assert_eq!(paths(&s), [r"C:\d\b.txt"], "no range from the old anchor");
     }
 

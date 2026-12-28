@@ -326,8 +326,8 @@ impl App {
     }
 
     /// A click on a row: the cursor goes there, and the row joins or leaves the selection.
-    pub(crate) fn click_row(&mut self, index: usize, shift: bool) {
-        self.core.click_row(index, shift);
+    pub(crate) fn click_row(&mut self, index: usize, ctrl: bool, shift: bool) {
+        self.core.click_row(index, ctrl, shift);
         self.focus_search = true;
     }
 

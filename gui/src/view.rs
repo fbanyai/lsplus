@@ -245,7 +245,10 @@ impl App {
         let sort = self.core.sort;
         let filter = self.core.filter.clone();
         let file_ops = self.file_op_enabled();
-        let shift = ui.input(|i| i.modifiers.shift);
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let all_selected = self.core.all_selected();
+        let some_selected = !self.core.selection.is_empty();
+        let mut toggle_all = false;
         let now = now_filetime();
         let mut builder = TableBuilder::new(ui)
             .id_salt("results")
@@ -271,7 +274,13 @@ impl App {
         builder
             .header(HEADER_HEIGHT, |mut header| {
                 for key in [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Modified] {
-                    let (_, response) = header.col(|ui| header_cell(ui, key, sort));
+                    let (_, response) = header.col(|ui| {
+                        if key == SortKey::Name {
+                            let hint = if all_selected { "Clear the selection" } else { "Select all" };
+                            toggle_all |= select_box(ui, all_selected, some_selected).on_hover_text(hint).clicked();
+                        }
+                        header_cell(ui, key, sort);
+                    });
                     if response.clicked() {
                         header_click = Some(key);
                     }
@@ -324,7 +333,7 @@ impl App {
                     }
                     let response = row.response();
                     if response.clicked() {
-                        clicked = Some((index, shift));
+                        clicked = Some(index);
                     }
                     // A double-click on the path column opens the folder, not the entry.
                     if response.double_clicked() && action.is_none() {
@@ -377,8 +386,11 @@ impl App {
         if let Some(key) = header_click {
             self.click_sort(key);
         }
-        if let Some((index, shift)) = clicked {
-            self.click_row(index, shift);
+        if let Some(index) = clicked {
+            self.click_row(index, ctrl, shift);
+        }
+        if toggle_all {
+            self.core.toggle_all();
         }
         match action {
             Some((index, RowAction::Open)) => self.open_row(index, false),
@@ -508,6 +520,27 @@ fn size_text(item: &Item) -> String {
 
 fn time_text(item: &Item, now: i64) -> String {
     item.meta.map(|m| ls_time(m.mtime, now)).unwrap_or_default()
+}
+
+/// The box in the table header: a check mark when all rows are selected, a dash for some rows.
+fn select_box(ui: &mut Ui, all: bool, some: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::click());
+    let painter = ui.painter();
+    if all || some {
+        painter.rect_filled(rect, 3.0, ACCENT);
+        let stroke = Stroke::new(1.6, WHITE);
+        let c = rect.center();
+        if all {
+            painter.line_segment([c + egui::vec2(-4.0, 0.0), c + egui::vec2(-1.2, 3.0)], stroke);
+            painter.line_segment([c + egui::vec2(-1.2, 3.0), c + egui::vec2(4.2, -3.2)], stroke);
+        } else {
+            painter.line_segment([c + egui::vec2(-4.0, 0.0), c + egui::vec2(4.0, 0.0)], stroke);
+        }
+    } else {
+        let color = if response.hovered() { ACCENT } else { TEXT_MUTED };
+        painter.rect_stroke(rect.shrink(0.5), 3.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn header_cell(ui: &mut Ui, key: SortKey, sort: Option<crate::results::Sort>) {

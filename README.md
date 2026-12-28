@@ -296,7 +296,7 @@ Only one GUI runs for each user. A later start shows the window of the first one
 
 Move and Delete never touch a restricted entry. A batch skips these entries and reports the count. There is no switch for this in the window.
 
-- `restricted_trees` in `gui.json`: each folder in this list is restricted, with all that it contains. Default: the Windows folder, the Program Files folders and `ProgramData`.
+- `restricted_trees` in `gui.json`: each folder in this list is restricted, with all that it contains. Default: the Windows folder and `ProgramData`.
 - `restricted_entries` in `gui.json`: only the entry itself is restricted. Default: the `Users` folder and your user folder.
 - A drive root is always restricted.
 - A folder that contains a restricted path is also restricted.

@@ -10,13 +10,17 @@ use lsplus::output::Item;
 
 use crate::engine::{Event, Kind, Request};
 use crate::query::{QueryError, QueryState};
-use crate::results::{sort_allowed, sort_items, sort_limit_message, Results, Sort, SortKey};
+use crate::results::{sort_allowed, sort_items, sort_limit_message, Results, Sort, SortKey, SORT_LIMIT};
 use crate::selection::Selection;
 
 pub struct Message {
     pub text: String,
     pub error: bool,
 }
+
+/// "Select all" asks the worker for the rows in parts of this size, so that it can answer
+/// between the parts.
+const ROWS_PART: usize = 5_000;
 
 pub enum Phase {
     /// The worker picks the engine and loads the index.
@@ -211,11 +215,27 @@ impl Session {
                 } else {
                     self.results.reorder(view);
                     self.selection.forget_anchor();
+                    if self.selection.is_all() {
+                        // The rows of the old order that did not arrive are lost: ask again.
+                        self.select_all();
+                    }
                 }
             }
-            Event::Rows { view, rows } => self.results.put_rows(view, rows),
+            Event::Rows { view, rows } => {
+                if view == self.results.view && self.selection.is_all() {
+                    for (_, item) in &rows {
+                        self.selection.add(item);
+                    }
+                }
+                self.results.put_rows(view, rows);
+            }
             Event::WalkItems { gen, items, total } => {
                 if gen == self.generation {
+                    if self.selection.is_all() {
+                        for item in items.iter().take(SORT_LIMIT.saturating_sub(self.results.shown)) {
+                            self.selection.add(item);
+                        }
+                    }
                     self.results.push_items(items, total);
                 }
             }
@@ -398,16 +418,59 @@ impl Session {
         }
     }
 
-    /// A click on a row: the row gets the keyboard cursor. A plain click toggles the row in the
-    /// selection. A Shift+click adds the rows from the anchor. A row that is not loaded is not
+    /// A click on a row: the row gets the keyboard cursor. A plain click selects only that row.
+    /// A Ctrl+click adds the row to the selection or removes it. A Shift+click selects the rows
+    /// from the anchor, and with Ctrl it keeps the old members. A row that is not loaded is not
     /// selected.
-    pub fn click_row(&mut self, index: usize, shift: bool) {
+    pub fn click_row(&mut self, index: usize, ctrl: bool, shift: bool) {
         self.selected = Some(index);
         let results = &self.results;
         if shift {
-            self.selection.select_range(index, |i| results.get(i));
+            self.selection.select_range(index, ctrl, |i| results.get(i));
         } else if let Some(item) = results.get(index) {
-            self.selection.toggle(index, item);
+            if ctrl {
+                self.selection.toggle(index, item);
+            } else {
+                self.selection.select_only(index, item);
+            }
+        }
+    }
+
+    /// `true` when "select all" is in effect or each row of the table is a member.
+    pub fn all_selected(&self) -> bool {
+        self.results.shown > 0 && (self.selection.is_all() || self.selection.len() >= self.results.shown)
+    }
+
+    /// The header box: selects all rows, or clears the selection when all rows are selected.
+    pub fn toggle_all(&mut self) {
+        if self.all_selected() {
+            self.selection.clear();
+        } else {
+            self.select_all();
+        }
+    }
+
+    /// Selects each row of the table. In MFT mode the worker sends the rows that are not loaded,
+    /// in parts, and each joins the selection on arrival.
+    pub fn select_all(&mut self) {
+        let shown = self.results.shown;
+        // A sort job holds the items.
+        if shown == 0 || self.results.is_sorting() {
+            return;
+        }
+        if shown > SORT_LIMIT {
+            self.error(format!("Select all works for {} matches or fewer", crate::format::group_thousands(SORT_LIMIT as u64)));
+            return;
+        }
+        self.selection.begin_all();
+        for index in 0..shown {
+            if let Some(item) = self.results.get(index) {
+                self.selection.add(item);
+            }
+        }
+        let view = self.results.view;
+        for part in self.results.missing(0..shown).chunks(ROWS_PART) {
+            self.outbox.push(Request::Rows { view, indices: part.to_vec() });
         }
     }
 
@@ -869,21 +932,79 @@ mod tests {
     }
 
     #[test]
-    fn a_click_toggles_the_row_and_moves_the_cursor() {
+    fn a_plain_click_selects_only_that_row_and_a_ctrl_shift_click_keeps_the_others() {
         let (mut s, _) = session_with_rows();
-        s.click_row(1, false);
+        s.click_row(0, true, false);
+        s.click_row(1, true, false);
+        s.click_row(3, false, false);
+        assert_eq!((s.selected, selected_paths(&s)), (Some(3), vec![r"C:\d".to_string()]));
+        s.click_row(3, false, false);
+        assert_eq!(selected_paths(&s), [r"C:\d"], "a double-click keeps the row");
+        s.click_row(4, false, true);
+        assert_eq!(selected_paths(&s), [r"C:\d", r"C:\e"]);
+        s.click_row(0, true, false);
+        s.click_row(1, true, true);
+        assert_eq!(selected_paths(&s), [r"C:\a", r"C:\b", r"C:\d", r"C:\e"], "Ctrl+Shift adds the range");
+        s.click_row(1, false, true);
+        assert_eq!(selected_paths(&s), [r"C:\a", r"C:\b"], "Shift alone replaces the selection");
+    }
+
+    #[test]
+    fn select_all_takes_the_loaded_rows_and_asks_for_the_others() {
+        let (mut s, q) = session_with_rows();
+        assert!(!s.all_selected());
+        s.outbox.clear();
+        s.toggle_all();
+        assert_eq!(selected_paths(&s).len(), 4);
+        assert!(s.all_selected(), "the box is set while row 2 loads");
+        assert!(matches!(s.outbox.as_slice(), [Request::Rows { view: 3, indices }] if indices == &[2]));
+        s.on_event(rows_event(9, &[(2, r"C:\old")]), &q);
+        assert_eq!(selected_paths(&s).len(), 4, "a row of an old view does not join");
+        s.on_event(rows_event(3, &[(2, r"C:\c")]), &q);
+        assert_eq!(selected_paths(&s), [r"C:\a", r"C:\b", r"C:\c", r"C:\d", r"C:\e"]);
+        // A Ctrl+click ends "select all": the box is clear again.
+        s.click_row(0, true, false);
+        assert!(!s.all_selected() && selected_paths(&s).len() == 4);
+        s.click_row(0, true, false);
+        assert!(s.all_selected(), "each row is a member");
+        s.toggle_all();
+        assert!(s.selection.is_empty() && !s.all_selected());
+    }
+
+    #[test]
+    fn select_all_asks_again_after_a_sort_and_has_a_limit() {
+        let (mut s, q) = session_with_rows();
+        s.toggle_all();
+        s.outbox.clear();
+        s.sort = Some(Sort { key: SortKey::Name, ascending: true });
+        s.on_event(Event::Sorted { gen: s.generation, view: 4, skipped: false }, &q);
+        assert!(matches!(s.outbox.as_slice(), [Request::Rows { view: 4, indices }] if indices.len() == 5));
+        s.on_event(searched(s.generation, 5, SORT_LIMIT + 1), &q);
+        s.toggle_all();
+        assert!(s.selection.is_empty() && !s.all_selected());
+        assert!(s.message.as_ref().is_some_and(|m| m.error && m.text.starts_with("Select all works for")));
+        s.on_event(searched(s.generation, 6, ROWS_PART * 2 + 1), &q);
+        s.outbox.clear();
+        s.toggle_all();
+        assert_eq!(s.outbox.len(), 3, "the rows are asked for in parts");
+    }
+
+    #[test]
+    fn a_ctrl_click_toggles_the_row_and_moves_the_cursor() {
+        let (mut s, _) = session_with_rows();
+        s.click_row(1, true, false);
         assert_eq!((s.selected, selected_paths(&s)), (Some(1), vec![r"C:\b".to_string()]));
-        s.click_row(3, false);
+        s.click_row(3, true, false);
         assert_eq!(selected_paths(&s), [r"C:\b", r"C:\d"]);
-        s.click_row(1, false);
+        s.click_row(1, true, false);
         assert_eq!((s.selected, selected_paths(&s)), (Some(1), vec![r"C:\d".to_string()]), "the cursor moves also on removal");
     }
 
     #[test]
     fn a_shift_click_selects_the_loaded_rows_of_the_range() {
         let (mut s, _) = session_with_rows();
-        s.click_row(0, false);
-        s.click_row(4, true);
+        s.click_row(0, true, false);
+        s.click_row(4, false, true);
         assert_eq!(selected_paths(&s), [r"C:\a", r"C:\b", r"C:\d", r"C:\e"], "row 2 is not loaded");
         assert_eq!(s.selected, Some(4));
     }
@@ -891,7 +1012,7 @@ mod tests {
     #[test]
     fn a_click_on_a_row_that_is_not_loaded_moves_only_the_cursor() {
         let (mut s, _) = session_with_rows();
-        s.click_row(2, false);
+        s.click_row(2, true, false);
         assert_eq!(s.selected, Some(2));
         assert!(s.selection.is_empty());
     }
@@ -899,8 +1020,8 @@ mod tests {
     #[test]
     fn a_new_search_a_new_scope_and_new_results_clear_the_selection_and_a_sort_keeps_it() {
         let (mut s, q) = session_with_rows();
-        s.click_row(0, false);
-        s.click_row(1, false);
+        s.click_row(0, true, false);
+        s.click_row(1, true, false);
         s.sort = Some(Sort { key: SortKey::Name, ascending: true });
         s.on_event(Event::Sorted { gen: s.generation, view: 4, skipped: false }, &q);
         assert_eq!(selected_paths(&s), [r"C:\a", r"C:\b"], "a sort keeps it");
@@ -908,14 +1029,14 @@ mod tests {
         assert!(s.selection.is_empty(), "a new search");
         s.on_event(searched(s.generation, 5, 5), &q);
         s.on_event(rows_event(5, &[(0, r"C:\a")]), &q);
-        s.click_row(0, false);
+        s.click_row(0, true, false);
         s.on_event(searched(s.generation, 6, 5), &q);
         assert!(s.selection.is_empty(), "new results");
-        s.click_row(0, false);
+        s.click_row(0, true, false);
         s.reset_for_scope(2, &q);
         assert!(s.selection.is_empty(), "a new scope");
         let (mut s, _) = session_with_rows();
-        s.click_row(0, false);
+        s.click_row(0, true, false);
         s.start_search(&query(""));
         assert!(s.selection.is_empty(), "an empty query clears the results");
     }
@@ -923,7 +1044,7 @@ mod tests {
     #[test]
     fn a_query_that_does_not_compile_keeps_the_selection_of_the_shown_results() {
         let (mut s, _) = session_with_rows();
-        s.click_row(0, false);
+        s.click_row(0, true, false);
         s.start_search(&invalid_regex("a("));
         assert!(s.filter_error.is_some());
         assert_eq!(selected_paths(&s), [r"C:\a"], "the results did not change");

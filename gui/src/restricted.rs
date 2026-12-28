@@ -27,17 +27,28 @@ fn is_drive_root(parts: &[String]) -> bool {
 /// The notices for the system folders that the defaults cannot protect: the variable is unset
 /// or is not an absolute path.
 pub fn default_notices(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
-    [("SystemRoot", "the Windows folder"), ("ProgramFiles", "Program Files"), ("ProgramData", "ProgramData")]
+    [("SystemRoot", "the Windows folder"), ("ProgramData", "ProgramData")]
         .into_iter()
         .filter(|(name, _)| !var(name).is_some_and(|v| std::path::Path::new(&v).is_absolute()))
         .map(|(name, what)| format!("{name} is not set or is not an absolute path: {what} is not protected"))
         .collect()
 }
 
-/// The folders of `restricted_trees` in `gui.json` for a missing key: the system folders.
+/// The folders of `restricted_trees` in `gui.json` for a missing key: the Windows folder and
+/// `ProgramData`.
 pub fn default_trees(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    trees_of(&["SystemRoot", "ProgramData"], var)
+}
+
+/// The defaults of the first version, with the Program Files folders. That version wrote them
+/// to `gui.json`: a file that has exactly this list did not change the defaults.
+pub fn first_default_trees(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    trees_of(&["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"], var)
+}
+
+fn trees_of(names: &[&str], var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut trees: Vec<String> = Vec::new();
-    for name in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"] {
+    for &name in names {
         let Some(value) = var(name).filter(|v| !v.is_empty()) else {
             continue;
         };
@@ -224,8 +235,8 @@ mod tests {
     fn the_notices_name_each_unset_or_relative_system_variable() {
         assert!(default_notices(vars).is_empty());
         let notices = default_notices(|n| (n == "SystemRoot").then(|| r"C:\Windows".to_string()));
-        assert_eq!(notices.len(), 2);
-        assert!(notices[0].starts_with("ProgramFiles ") && notices[1].starts_with("ProgramData "));
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].starts_with("ProgramData "));
         let relative = default_notices(|n| Some(if n == "ProgramData" { "ProgramData".into() } else { r"C:\x".to_string() }));
         assert_eq!(relative.len(), 1);
         assert!(relative[0].starts_with("ProgramData "));
@@ -234,7 +245,8 @@ mod tests {
 
     #[test]
     fn the_defaults_skip_unset_variables_and_duplicates() {
-        assert_eq!(default_trees(vars), [r"C:\Windows", r"C:\Program Files", r"C:\ProgramData"]);
+        assert_eq!(default_trees(vars), [r"C:\Windows", r"C:\ProgramData"], "Program Files is not restricted");
+        assert_eq!(first_default_trees(vars), [r"C:\Windows", r"C:\Program Files", r"C:\ProgramData"]);
         assert_eq!(default_entries(vars), [r"C:\Users", r"C:\Users\Admin"]);
         assert!(default_trees(|_| None).is_empty() && default_entries(|_| None).is_empty());
         assert_eq!(default_entries(|n| (n == "SystemDrive").then(|| r"D:\".to_string())), [r"D:\Users"]);
