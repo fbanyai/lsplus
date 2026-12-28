@@ -12,6 +12,9 @@
 - [ ] Compare the launcher and the MFT-mode results screen with `docs/gui/signal-brutalist.png`. The start screen and a walk-mode results screen were seen, and they are close to the mockup.
 - [ ] Review the last style round (`gui/src/theme.rs`, `widgets.rs`, `view.rs`, in commit `d2843f5`). It came after the refuter pass, so no refuter read it.
 - [ ] Run `shell_reveal` with unusual names and the UAC-refused message against the real shell.
+- [ ] Check the GUI row actions by hand: double-click on the Path column, "Open folder", "Search in this folder", "Move to..." and "Delete" (walk mode and MFT mode; the row must go away after the operation).
+- [ ] Check Delete on a drive with no Recycle Bin (network or removable): Windows must warn before a permanent delete. Not tested, because the test deletes for real.
+- [ ] Decide the `lsplus --gui` option. The code is in the work tree, not committed (`src/cli.rs`, `src/main.rs`, `tests/cli.rs`). It failed the refuter two times: with a pipe (`lsplus --gui x | more`), the reader blocks until the GUI closes, because the GUI process inherits the pipe handle. Proposed fix: start the GUI with `ShellExecuteW` (`shell_execute` in `src/ntfs/sys.rs`).
 - [ ] Let the user cancel a running index load (a new scope waits for it now).
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
 - [ ] Add an application icon and a version resource to `lsplus-gui.exe`.
@@ -28,6 +31,14 @@
 - A drive-relative PATH such as `C:foo` prints paths as typed (`C:foo\x`). Only a bare `C:` is made absolute. Valid Windows paths, but inconsistent.
 
 ## Sessions
+
+### 2026-12-28 - One-argument `C:\*.log`, `build.ps1`, GUI row actions (open folder, search in folder, move, delete)
+
+- `4b3c804`: one argument with an existing directory part (`C:\*.log`) is PATH and PATTERN, in the CLI and in the GUI start arguments (`cli::split_dir_pattern`). Not with `--regex` or `--full-path`.
+- `3ba9518`: `build.ps1` builds the release binaries and copies them to `D:\Tools\lsplus` (`-Dest` changes the folder). Cargo has no after-build event.
+- GUI row actions: see "Move and delete" in `docs/design.md`. User decision: Delete goes to the Recycle Bin only, after a confirmation. The rule "never write to the scanned volume" now has this one exception (`CLAUDE.md`).
+- Review: the refuter failed the first round. Blocker: a name that ends with a dot or a space made the shell act on a different entry. Major: the context menu used the row index of the click, not the entry that the menu opened on. Minor: U+FFFD display paths, and no journal refresh inside 2 s. All fixed; the second round passed.
+- `lsplus --gui`: not committed, see the open TODOs.
 
 ### 2026-12-15 - GUI crate (egui, Signal Brutalist), structured library API
 

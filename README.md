@@ -6,7 +6,7 @@ A fast `ls` and `find` for Windows. With administrator rights, it reads the NTFS
 - **Familiar**: `lsplus` lists a directory like `ls`. `lsplus -r C:\ report` searches like `find` or `locate`. `-l` prints like `ls -l` and `ls -lR`.
 - **Flexible matching**: substring with smart case, glob (`*.rs`), regex, full-path matching, and filters for type, extension, size and time.
 - **Script-friendly**: NDJSON, CSV, NUL-separated output, `--count`, and clear exit codes.
-- **Read-only**: it opens the volume and the files with read access only. The only files it writes are the optional `--cache` file and the settings file of the GUI.
+- **Read-only**: it opens the volume and the files with read access only. The only files it writes are the optional `--cache` file and the settings file of the GUI. The GUI moves or deletes an entry only on your command.
 - **Desktop window**: `lsplus-gui` gives the same search in a window with live results, a quick launcher and a tray icon. See [GUI](#gui).
 - **Safe fallback**: without administrator rights, or on FAT, exFAT, ReFS or network drives, it uses a parallel directory walk and says so on stderr.
 
@@ -272,7 +272,12 @@ target\release\lsplus-gui.exe [PATH] [PATTERN]
 - Mode toggle: substring, glob or regex.
 - Filter chips: type, extensions, size (for example `+10M`), newer, older, include hidden, match on full path.
 - Results table: Name (the match is on a yellow highlight), Path, Size, Modified. A match counter and a status bar show the engine, the entries, the matches, the time and messages.
-- Enter or double-click opens the row. Ctrl+Enter shows it in Explorer. The context menu has Open, Reveal in Explorer and Copy path. Up and Down move the selection.
+- Enter or double-click opens the row. Ctrl+Enter shows it in Explorer. A double-click on the Path column opens the folder of the row. Up and Down move the selection.
+- The context menu has Open, Open folder, Reveal in Explorer, Copy path, Search in this folder, Move to... and Delete.
+- "Search in this folder" makes the folder of the row the scope and searches again. A directory row gives the directory itself.
+- "Move to..." asks for a destination folder. Windows asks before it replaces an entry with the same name.
+- "Delete" asks for a confirmation, then sends the entry to the Recycle Bin. Windows warns when the entry cannot go to the Recycle Bin.
+- Move and Delete refuse a name that ends with a dot or a space, a name that is not valid Unicode, and a path longer than 259 characters. Use Explorer for those.
 
 ### Quick launcher
 
@@ -280,7 +285,7 @@ Press Ctrl+Alt+Space to open a small search box with the first 8 results. Enter 
 
 ### Files and limits
 
-- The GUI writes `%LOCALAPPDATA%\lsplus\gui.json` (scope, mode and hotkey text) and the lsplus cache file. It never writes to the scanned volume. There is no settings screen: edit `gui.json` to change the hotkey.
+- The GUI writes `%LOCALAPPDATA%\lsplus\gui.json` (scope, mode and hotkey text) and the lsplus cache file. It changes the scanned volume only when you use "Move to..." or "Delete". There is no settings screen: edit `gui.json` to change the hotkey.
 - The table holds the first 1,000,000 matches and shows the full count.
 - A sort by Path, Size or Modified needs 100,000 matches or fewer. A sort by Name has no limit.
 - An empty query starts no search.

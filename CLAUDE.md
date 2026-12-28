@@ -31,12 +31,13 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 
 ## Critical Rules
 
-- Never write to the scanned volume. Volume: `GENERIC_READ`; files: `FILE_READ_ATTRIBUTES`. Only `--cache` writes a file.
+- Never write to the scanned volume. Volume: `GENERIC_READ`; files: `FILE_READ_ATTRIBUTES`. Only `--cache` writes a file. The one exception is the GUI row actions "Move to..." and "Delete" (`shell_move`, `shell_recycle`), which run only on a user command.
+- Delete goes to the Recycle Bin only (`FOF_ALLOWUNDO`), after a confirmation. `file_op_list` must refuse each path that the shell could read as a different entry (relative, `\\?\`, a name that ends with a dot or a space).
 - `unsafe` only in `src/ntfs/`, each block with `// SAFETY:` (clippy `undocumented_unsafe_blocks` is on). No `unwrap`/`expect` outside tests.
 - MFT enumeration uses `HighUsn = i64::MAX`; a cut-off drops files that change during the scan.
 - A journal `HARD_LINK_CHANGE` record must not be applied by name; resolve the current link via `OpenFileById` (see `cache::resolve_link_changes`).
 - Paths built for Win32 calls need the `\\?\` prefix (long paths, trailing dots).
-- The GUI writes only `%LOCALAPPDATA%\lsplus\gui.json` and the cache file. `gui` has `#![forbid(unsafe_code)]`: put its Win32 calls in `src/ntfs/sys.rs`.
+- The GUI writes only `%LOCALAPPDATA%\lsplus\gui.json` and the cache file, plus the two row actions above. `gui` has `#![forbid(unsafe_code)]`: put its Win32 calls in `src/ntfs/sys.rs`.
 - A `LiveIndex` entry number is valid only until the next `refresh`.
 - Integration tests for the walk must force `EngineChoice::Walk`: the dev shell can be elevated (check with `lsplus::ntfs::sys::is_elevated` or `fsutil dirty query C:`), and then `Auto` takes the MFT path. Tests that change the CWD hold `CWD_LOCK`.
 - In auto-glob mode (pattern has `*`/`?`, no `-g`), `[ ] { }` are escaped (`filter::auto_glob`).
