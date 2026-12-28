@@ -138,6 +138,10 @@ pub struct Cli {
     /// Keep the index in %LOCALAPPDATA%\lsplus and update it from the USN journal
     #[arg(long)]
     pub cache: bool,
+
+    /// Open the GUI (lsplus-gui.exe from the folder of lsplus.exe) with PATH and PATTERN; other options are not used
+    #[arg(long)]
+    pub gui: bool,
 }
 
 /// Splits one argument such as `C:\*.log` into an existing directory and a name pattern.

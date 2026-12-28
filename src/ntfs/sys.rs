@@ -1,6 +1,6 @@
 //! Process, console and time helpers.
 
-use std::ffi::{c_void, OsStr};
+use std::ffi::{c_void, OsStr, OsString};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -156,15 +156,30 @@ pub fn is_elevated() -> bool {
 pub fn restart_elevated() -> Result<(), NtfsError> {
     let exe = std::env::current_exe().map_err(|e| io_error("current_exe", "this program", &e))?;
     let dir = std::env::current_dir().map_err(|e| io_error("current_dir", "this program", &e))?;
+    let params = params_line(std::env::args_os().skip(1));
+    shell_execute("runas", &shell_path(&exe), Some(&params), Some(&shell_path(&dir)), &exe)
+}
+
+/// Starts a program with `args` in the current directory and does not wait for it.
+/// The shell starts it, so it gets no handle of this process: a reader of a pipe from this
+/// process does not wait for the program.
+pub fn start_program(exe: &Path, args: &[OsString]) -> Result<(), NtfsError> {
+    let dir = std::env::current_dir().map_err(|e| io_error("current_dir", "this program", &e))?;
+    let params = params_line(args.iter().cloned());
+    shell_execute("open", &shell_path(exe), Some(&params), Some(&shell_path(&dir)), exe)
+}
+
+/// The arguments as one NUL-terminated command line.
+fn params_line(args: impl Iterator<Item = OsString>) -> Vec<u16> {
     let mut params: Vec<u16> = Vec::new();
-    for arg in std::env::args_os().skip(1) {
+    for arg in args {
         if !params.is_empty() {
             params.push(u16::from(b' '));
         }
         params.extend(quote_arg(&arg));
     }
     params.push(0);
-    shell_execute("runas", &shell_path(&exe), Some(&params), Some(&shell_path(&dir)), &exe)
+    params
 }
 
 /// Opens a file or a directory with its default program.
