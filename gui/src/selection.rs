@@ -1,0 +1,507 @@
+//! The rows that the user selected for a batch job, and the plan of that job.
+//! The selection is keyed by the full path, not by row index: the rows move when the results
+//! change or sort. It has no window and touches no file, so tests can drive it.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use lsplus::filter::{entry_type, EntryType};
+use lsplus::ntfs::sys::file_op_supported;
+use lsplus::output::{human_size, Item};
+
+use crate::restricted::{components, Restricted};
+
+/// What the summary needs of a selected entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Member {
+    attrs: u32,
+    /// The size of a file. `None` for a folder, and for a file whose size is not loaded.
+    size: Option<u64>,
+}
+
+impl Member {
+    fn of(item: &Item) -> Self {
+        Self { attrs: item.attrs, size: item.file_size() }
+    }
+
+    fn is_dir(&self) -> bool {
+        entry_type(self.attrs) == EntryType::Dir
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Selection {
+    /// Sorted by path, so that dialogs list the entries in a stable order.
+    members: BTreeMap<String, Member>,
+    /// The row where a Shift+click range starts.
+    anchor: Option<usize>,
+}
+
+impl Selection {
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        self.members.contains_key(path)
+    }
+
+    /// Drops all members and the anchor.
+    pub fn clear(&mut self) {
+        self.members.clear();
+        self.anchor = None;
+    }
+
+    /// The rows moved: a row index is no start for a range any more.
+    pub fn forget_anchor(&mut self) {
+        self.anchor = None;
+    }
+
+    /// A click: the row joins the selection, or leaves it. It becomes the start of a range.
+    pub fn toggle(&mut self, index: usize, item: &Item) {
+        if self.members.remove(&item.path).is_none() {
+            self.members.insert(item.path.clone(), Member::of(item));
+        }
+        self.anchor = Some(index);
+    }
+
+    /// A Shift+click: the rows from the anchor to `index` join the selection. A row that is not
+    /// loaded (`row` gives `None`) is skipped. Without an anchor, only `index` joins.
+    pub fn select_range<'a>(&mut self, index: usize, row: impl Fn(usize) -> Option<&'a Item>) {
+        let from = self.anchor.unwrap_or(index);
+        for i in from.min(index)..=from.max(index) {
+            if let Some(item) = row(i) {
+                self.members.insert(item.path.clone(), Member::of(item));
+            }
+        }
+        self.anchor.get_or_insert(index);
+    }
+
+    /// The path and the attributes of every member.
+    pub fn entries(&self) -> Vec<(String, u32)> {
+        self.members.iter().map(|(path, m)| (path.clone(), m.attrs)).collect()
+    }
+
+    /// How many members the list refuses for Move and Delete.
+    pub fn restricted_count(&self, restricted: &Restricted) -> usize {
+        self.members.keys().filter(|path| restricted.source_block(path).is_some()).count()
+    }
+
+    pub fn summary(&self) -> Summary {
+        let mut summary = Summary { count: self.members.len(), ..Summary::default() };
+        for member in self.members.values() {
+            if member.is_dir() {
+                summary.folders += 1;
+                continue;
+            }
+            summary.files += 1;
+            match member.size {
+                Some(size) => summary.known_size += size,
+                None => summary.unknown_sizes += 1,
+            }
+        }
+        summary
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub count: usize,
+    pub files: usize,
+    pub folders: usize,
+    /// The sum of the sizes that are loaded.
+    pub known_size: u64,
+    /// Files without a loaded size: the total is at least `known_size`.
+    pub unknown_sizes: usize,
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+impl Summary {
+    /// The text of the summary bar, for example "3 selected: 2 files, 1 folder, 4.0K".
+    pub fn text(&self, restricted: usize) -> String {
+        let mut text = format!(
+            "{} selected: {}, {}",
+            self.count,
+            plural(self.files, "file", "files"),
+            plural(self.folders, "folder", "folders")
+        );
+        if self.files > 0 {
+            let at_least = if self.unknown_sizes > 0 { "at least " } else { "" };
+            text.push_str(&format!(", {at_least}{}", human_size(self.known_size)));
+        }
+        if restricted > 0 {
+            text.push_str(&format!(", {restricted} restricted"));
+        }
+        text
+    }
+}
+
+/// The delete confirmation lists this many paths.
+const PROMPT_PATHS: usize = 10;
+
+/// What a batch job will act on, and what it leaves out.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub targets: Vec<PathBuf>,
+    pub files: usize,
+    pub folders: usize,
+    pub restricted: usize,
+    /// The path has U+FFFD: it shows a part of a name that is not valid Unicode.
+    pub invalid_name: usize,
+    /// `file_op_supported` refuses the path.
+    pub unsupported: usize,
+    /// Inside a folder that is a target: the folder already covers it.
+    pub nested: usize,
+}
+
+impl Plan {
+    /// Builds the plan from `(path, attributes)` pairs.
+    pub fn build(entries: &[(String, u32)], restricted: &Restricted) -> Plan {
+        let mut plan = Plan::default();
+        let mut kept: Vec<(&str, u32)> = Vec::new();
+        for (path, attrs) in entries {
+            if restricted.source_block(path).is_some() {
+                plan.restricted += 1;
+            } else if path.contains(char::REPLACEMENT_CHARACTER) {
+                plan.invalid_name += 1;
+            } else if file_op_supported(std::path::Path::new(path)).is_err() {
+                plan.unsupported += 1;
+            } else {
+                kept.push((path, *attrs));
+            }
+        }
+        let folders: Vec<Vec<String>> =
+            kept.iter().filter(|(_, attrs)| entry_type(*attrs) == EntryType::Dir).filter_map(|(path, _)| components(path)).collect();
+        for (path, attrs) in kept {
+            let parts = components(path).unwrap_or_default();
+            if folders.iter().any(|folder| parts.len() > folder.len() && parts.starts_with(folder)) {
+                plan.nested += 1;
+                continue;
+            }
+            if entry_type(attrs) == EntryType::Dir {
+                plan.folders += 1;
+            } else {
+                plan.files += 1;
+            }
+            plan.targets.push(PathBuf::from(path));
+        }
+        plan
+    }
+
+    /// The skipped entries by reason, for example "3 restricted, 1 unsupported name". `None` when
+    /// nothing was skipped.
+    pub fn skipped_text(&self) -> Option<String> {
+        let reasons = [
+            (self.restricted, "restricted"),
+            (self.invalid_name, "name that is not valid Unicode"),
+            (self.unsupported, "unsupported name"),
+            (self.nested, "inside a selected folder"),
+        ];
+        let parts: Vec<String> = reasons.iter().filter(|(count, _)| *count > 0).map(|(count, why)| format!("{count} {why}")).collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// The text for the confirmation of a delete: the counts, the first paths and the skips.
+    pub fn delete_prompt(&self) -> String {
+        let counts = match (self.files, self.folders) {
+            (files, 0) => plural(files, "file", "files"),
+            (0, folders) => plural(folders, "folder", "folders"),
+            (files, folders) => format!("{} and {}", plural(files, "file", "files"), plural(folders, "folder", "folders")),
+        };
+        let mut text = format!("Move {counts} to the Recycle Bin?");
+        if self.folders > 0 {
+            text.push_str("\nFolders go with all their contents.");
+        }
+        text.push('\n');
+        for path in self.targets.iter().take(PROMPT_PATHS) {
+            text.push_str(&format!("\n{}", path.display()));
+        }
+        if self.targets.len() > PROMPT_PATHS {
+            text.push_str(&format!("\nand {} more", self.targets.len() - PROMPT_PATHS));
+        }
+        if let Some(skipped) = self.skipped_text() {
+            text.push_str(&format!("\n\nSkipped: {skipped}"));
+        }
+        text
+    }
+
+    /// The message after the job, for example "Deleted 12 entries. Skipped: 3 restricted".
+    pub fn done_text(&self, verb: &str) -> String {
+        let mut text = format!("{verb} {}.", plural(self.targets.len(), "entry", "entries"));
+        if let Some(skipped) = self.skipped_text() {
+            text.push_str(&format!(" Skipped: {skipped}"));
+        }
+        text
+    }
+
+    /// Why `dest` is no destination for Move, or `None` when it is allowed. A restricted tree,
+    /// and a target or the inside of a target, are refused.
+    pub fn destination_problem(&self, dest: &str, restricted: &Restricted) -> Option<String> {
+        if let Some(tree) = restricted.destination_block(dest) {
+            return Some(format!("The destination is restricted: {tree}"));
+        }
+        let parts = components(dest)?;
+        let covered = self.targets.iter().any(|t| components(&t.to_string_lossy()).is_some_and(|target| parts.starts_with(&target)));
+        covered.then(|| "The destination is one of the entries to move, or inside one".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lsplus::index::attr;
+    use lsplus::ntfs::meta::FileMeta;
+
+    use super::*;
+
+    fn file(path: &str, size: Option<u64>) -> Item {
+        Item::new(path.to_string(), attr::ARCHIVE, size.map(|size| FileMeta { size, mtime: 1 }))
+    }
+
+    fn dir(path: &str) -> Item {
+        Item::new(path.to_string(), attr::DIRECTORY, None)
+    }
+
+    fn rows() -> Vec<Option<Item>> {
+        vec![Some(file(r"C:\d\a.txt", Some(10))), Some(file(r"C:\d\b.txt", Some(20))), None, Some(dir(r"C:\d\sub")), Some(file(r"C:\d\e.txt", None))]
+    }
+
+    fn paths(s: &Selection) -> Vec<String> {
+        s.entries().into_iter().map(|(p, _)| p).collect()
+    }
+
+    #[test]
+    fn a_click_toggles_a_row_by_path() {
+        let rows = rows();
+        let mut s = Selection::default();
+        let a = rows[0].as_ref().unwrap();
+        s.toggle(0, a);
+        assert!(s.contains(r"C:\d\a.txt") && !s.is_empty());
+        s.toggle(0, a);
+        assert!(!s.contains(r"C:\d\a.txt") && s.is_empty(), "the second click removes it");
+        // The same path at another row index is the same member.
+        s.toggle(0, a);
+        s.toggle(7, a);
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn a_double_click_leaves_the_selection_as_it_was() {
+        let rows = rows();
+        let b = rows[1].as_ref().unwrap();
+        let mut s = Selection::default();
+        s.toggle(1, b);
+        s.toggle(1, b);
+        assert!(s.is_empty());
+        s.toggle(0, rows[0].as_ref().unwrap());
+        s.toggle(1, b);
+        s.toggle(1, b);
+        assert_eq!(paths(&s), [r"C:\d\a.txt"]);
+    }
+
+    #[test]
+    fn a_range_adds_the_loaded_rows_and_skips_the_row_that_is_not_loaded() {
+        let rows = rows();
+        let get = |i: usize| rows.get(i).and_then(Option::as_ref);
+        let mut s = Selection::default();
+        s.toggle(0, rows[0].as_ref().unwrap());
+        s.select_range(4, get);
+        assert_eq!(paths(&s), [r"C:\d\a.txt", r"C:\d\b.txt", r"C:\d\e.txt", r"C:\d\sub"], "row 2 is not loaded");
+        // A range upwards works too, and it adds to what is there.
+        let mut up = Selection::default();
+        up.toggle(4, rows[4].as_ref().unwrap());
+        up.select_range(1, get);
+        assert_eq!(paths(&up), [r"C:\d\b.txt", r"C:\d\e.txt", r"C:\d\sub"]);
+    }
+
+    #[test]
+    fn a_range_without_an_anchor_selects_the_clicked_row_only() {
+        let rows = rows();
+        let get = |i: usize| rows.get(i).and_then(Option::as_ref);
+        let mut s = Selection::default();
+        s.select_range(1, get);
+        assert_eq!(paths(&s), [r"C:\d\b.txt"]);
+        let mut forgot = Selection::default();
+        forgot.toggle(0, rows[0].as_ref().unwrap());
+        forgot.forget_anchor();
+        forgot.select_range(1, get);
+        assert_eq!(paths(&forgot), [r"C:\d\a.txt", r"C:\d\b.txt"], "the old member stays, no range");
+    }
+
+    #[test]
+    fn clear_drops_the_members_and_the_anchor() {
+        let rows = rows();
+        let get = |i: usize| rows.get(i).and_then(Option::as_ref);
+        let mut s = Selection::default();
+        s.toggle(0, rows[0].as_ref().unwrap());
+        s.clear();
+        assert!(s.is_empty());
+        s.select_range(1, get);
+        assert_eq!(paths(&s), [r"C:\d\b.txt"], "no range from the old anchor");
+    }
+
+    #[test]
+    fn the_summary_counts_files_folders_and_sizes() {
+        let rows = rows();
+        let mut s = Selection::default();
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(item) = row {
+                if i != 4 {
+                    s.toggle(i, item);
+                }
+            }
+        }
+        let summary = s.summary();
+        assert_eq!(summary, Summary { count: 3, files: 2, folders: 1, known_size: 30, unknown_sizes: 0 });
+        assert_eq!(summary.text(0), "3 selected: 2 files, 1 folder, 30B");
+        assert_eq!(summary.text(2), "3 selected: 2 files, 1 folder, 30B, 2 restricted");
+    }
+
+    #[test]
+    fn an_unknown_size_makes_the_total_at_least() {
+        let rows = rows();
+        let mut s = Selection::default();
+        s.toggle(0, rows[0].as_ref().unwrap());
+        s.toggle(4, rows[4].as_ref().unwrap());
+        let summary = s.summary();
+        assert_eq!((summary.known_size, summary.unknown_sizes), (10, 1));
+        assert_eq!(summary.text(0), "2 selected: 2 files, 0 folders, at least 10B");
+    }
+
+    #[test]
+    fn folders_have_no_size_and_the_text_says_one_file_and_one_folder() {
+        let mut s = Selection::default();
+        s.toggle(0, &dir(r"C:\x"));
+        assert_eq!(s.summary().text(0), "1 selected: 0 files, 1 folder", "no size for folders only");
+        s.toggle(1, &file(r"C:\y.txt", Some(2048)));
+        assert_eq!(s.summary().text(0), "2 selected: 1 file, 1 folder, 2.0K");
+    }
+
+    #[test]
+    fn the_restricted_count_uses_the_list() {
+        let list = Restricted::new(&[r"C:\Windows".into()], &[]);
+        let mut s = Selection::default();
+        s.toggle(0, &file(r"C:\Windows\a.dll", Some(1)));
+        s.toggle(1, &file(r"C:\Windows.old\a.dll", Some(1)));
+        assert_eq!(s.restricted_count(&list), 1);
+    }
+
+    fn entry(path: &str, attrs: u32) -> (String, u32) {
+        (path.to_string(), attrs)
+    }
+
+    fn list() -> Restricted {
+        Restricted::new(&[r"C:\Windows".into()], &[r"C:\Users".into()])
+    }
+
+    #[test]
+    fn the_plan_keeps_plain_entries_and_counts_files_and_folders() {
+        let plan = Plan::build(&[entry(r"C:\d\a.txt", 0), entry(r"C:\d\sub", attr::DIRECTORY)], &list());
+        assert_eq!(plan.targets, [PathBuf::from(r"C:\d\a.txt"), PathBuf::from(r"C:\d\sub")]);
+        assert_eq!((plan.files, plan.folders), (1, 1));
+        assert_eq!(plan.skipped_text(), None);
+    }
+
+    #[test]
+    fn the_plan_skips_restricted_entries() {
+        let plan = Plan::build(&[entry(r"C:\Windows\x.dll", 0), entry(r"C:\Users", attr::DIRECTORY), entry(r"C:\ok.txt", 0)], &list());
+        assert_eq!(plan.targets, [PathBuf::from(r"C:\ok.txt")]);
+        assert_eq!(plan.restricted, 2);
+        assert_eq!(plan.skipped_text().as_deref(), Some("2 restricted"));
+    }
+
+    #[test]
+    fn the_plan_skips_names_that_are_not_valid_unicode_and_unsupported_names() {
+        let lossy = "C:\\d\\\u{FFFD}x.txt";
+        let plan = Plan::build(&[entry(lossy, 0), entry(r"C:\d\dot.", 0), entry(r"relative.txt", 0), entry(r"C:\d\ok.txt", 0)], &list());
+        assert_eq!(plan.targets, [PathBuf::from(r"C:\d\ok.txt")]);
+        assert_eq!((plan.invalid_name, plan.unsupported), (1, 2));
+        assert_eq!(plan.skipped_text().as_deref(), Some("1 name that is not valid Unicode, 2 unsupported name"));
+    }
+
+    #[test]
+    fn the_plan_skips_an_entry_inside_a_selected_folder() {
+        let plan = Plan::build(
+            &[
+                entry(r"C:\a", attr::DIRECTORY),
+                entry(r"C:\a\b\c.txt", 0),
+                entry(r"C:\A\b", attr::DIRECTORY),
+                entry(r"C:\ab.txt", 0),
+                entry(r"C:\a2", attr::DIRECTORY),
+            ],
+            &list(),
+        );
+        assert_eq!(plan.targets, [PathBuf::from(r"C:\a"), PathBuf::from(r"C:\ab.txt"), PathBuf::from(r"C:\a2")]);
+        assert_eq!(plan.nested, 2, "also with another case");
+        assert_eq!((plan.files, plan.folders), (1, 2));
+    }
+
+    #[test]
+    fn a_name_that_starts_like_a_selected_folder_is_not_nested() {
+        let plan = Plan::build(&[entry(r"C:\a\b", attr::DIRECTORY), entry(r"C:\a\bc", 0), entry(r"C:\a\bc\d", attr::DIRECTORY)], &list());
+        assert_eq!(plan.nested, 0);
+        assert_eq!(plan.targets.len(), 3);
+    }
+
+    #[test]
+    fn a_skipped_folder_does_not_cover_its_content() {
+        // The folder is skipped, so it covers nothing. Its file is skipped for its own reason.
+        let plan = Plan::build(&[entry(r"C:\d\dot.", attr::DIRECTORY), entry(r"C:\d\dot.\x.txt", 0)], &list());
+        assert!(plan.targets.is_empty());
+        assert_eq!((plan.unsupported, plan.nested), (2, 0));
+    }
+
+    #[test]
+    fn a_link_to_a_folder_does_not_cover_what_is_under_its_path() {
+        let link = attr::DIRECTORY | attr::REPARSE_POINT;
+        let plan = Plan::build(&[entry(r"C:\l", link), entry(r"C:\l\x.txt", 0)], &list());
+        assert_eq!(plan.nested, 0, "the link moves, not what it points to");
+        assert_eq!((plan.files, plan.folders), (2, 0));
+    }
+
+    #[test]
+    fn a_plan_with_every_entry_skipped_has_no_target() {
+        let plan = Plan::build(&[entry(r"C:\Windows", attr::DIRECTORY), entry(r"C:\Users", attr::DIRECTORY)], &list());
+        assert!(plan.targets.is_empty());
+        assert_eq!(plan.skipped_text().as_deref(), Some("2 restricted"));
+        assert!(Plan::build(&[], &list()).targets.is_empty());
+    }
+
+    #[test]
+    fn a_destination_cannot_be_restricted_a_target_or_inside_a_target() {
+        let r = list();
+        let plan = Plan::build(&[entry(r"C:\a\b", attr::DIRECTORY), entry(r"C:\a\f.txt", 0)], &r);
+        assert!(plan.destination_problem(r"C:\Windows\Temp", &r).unwrap().contains("restricted"));
+        assert!(plan.destination_problem(r"C:\a\b", &r).is_some(), "a target");
+        assert!(plan.destination_problem(r"c:\A\B\deep", &r).is_some(), "inside a target");
+        assert!(plan.destination_problem(r"C:\a\bc", &r).is_none(), "a sibling with the same prefix");
+        assert!(plan.destination_problem(r"C:\a", &r).is_none(), "the parent is allowed");
+        assert!(plan.destination_problem(r"C:\", &r).is_none(), "a drive root is allowed");
+        assert!(plan.destination_problem(r"D:\Backup", &r).is_none());
+    }
+
+    #[test]
+    fn the_delete_prompt_counts_lists_ten_paths_and_names_the_skips() {
+        let mut entries: Vec<(String, u32)> = (0..12).map(|i| entry(&format!(r"C:\d\f{i:02}.txt"), 0)).collect();
+        entries.push(entry(r"C:\d\sub", attr::DIRECTORY));
+        entries.push(entry(r"C:\Windows\x.dll", 0));
+        let prompt = Plan::build(&entries, &list()).delete_prompt();
+        assert!(prompt.starts_with("Move 12 files and 1 folder to the Recycle Bin?"), "{prompt}");
+        assert!(prompt.contains("with all their contents"));
+        assert_eq!(prompt.matches(".txt").count(), 10, "ten paths");
+        assert!(prompt.contains("and 3 more") && prompt.ends_with("Skipped: 1 restricted"), "{prompt}");
+        let one = Plan::build(&[entry(r"C:\d\a.txt", 0)], &list()).delete_prompt();
+        assert!(one.starts_with("Move 1 file to the Recycle Bin?") && !one.contains("contents") && !one.contains("more"), "{one}");
+    }
+
+    #[test]
+    fn the_result_text_gives_the_count_and_the_skips() {
+        let entries = [entry(r"C:\a.txt", 0), entry(r"C:\Windows\x", 0), entry(r"C:\Users", 0), entry(r"C:\d\dot.", 0)];
+        let plan = Plan::build(&entries, &list());
+        assert_eq!(plan.done_text("Deleted"), "Deleted 1 entry. Skipped: 2 restricted, 1 unsupported name");
+        let plain = Plan::build(&[entry(r"C:\a", 0), entry(r"C:\b", 0)], &list());
+        assert_eq!(plain.done_text("Moved"), "Moved 2 entries.");
+    }
+}

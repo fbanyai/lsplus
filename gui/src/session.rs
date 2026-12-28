@@ -11,6 +11,7 @@ use lsplus::output::Item;
 use crate::engine::{Event, Kind, Request};
 use crate::query::{QueryError, QueryState};
 use crate::results::{sort_allowed, sort_items, sort_limit_message, Results, Sort, SortKey};
+use crate::selection::Selection;
 
 pub struct Message {
     pub text: String,
@@ -58,7 +59,10 @@ pub struct Session {
     pub journal_active: bool,
     pub results: Results,
     pub sort: Option<Sort>,
+    /// The keyboard cursor: Up and Down move it, Enter opens it.
     pub selected: Option<usize>,
+    /// The rows that a batch job acts on.
+    pub selection: Selection,
     pub launcher_sel: usize,
     /// A message of the last action. A new search clears it.
     pub message: Option<Message>,
@@ -96,6 +100,7 @@ impl Session {
             results: Results::default(),
             sort: None,
             selected: None,
+            selection: Selection::default(),
             launcher_sel: 0,
             message: None,
             notices: Vec::new(),
@@ -135,6 +140,7 @@ impl Session {
         self.filter_error = None;
         self.results.clear();
         self.selected = None;
+        self.selection.clear();
         self.launcher_sel = 0;
         self.pending_open = None;
         self.message = None;
@@ -172,6 +178,7 @@ impl Session {
                 self.entries = entries;
                 self.journal_active = journal_active;
                 self.selected = None;
+                self.selection.clear();
                 self.launcher_sel = 0;
                 self.state = SearchState::Done { elapsed };
                 if sort_skipped {
@@ -189,6 +196,7 @@ impl Session {
                 }
                 self.results.set_view(view, 0, 0);
                 self.selected = None;
+                self.selection.clear();
                 self.launcher_sel = 0;
                 self.pending_open = None;
                 self.state = SearchState::Idle;
@@ -202,6 +210,7 @@ impl Session {
                     self.reject_sort();
                 } else {
                     self.results.reorder(view);
+                    self.selection.forget_anchor();
                 }
             }
             Event::Rows { view, rows } => self.results.put_rows(view, rows),
@@ -234,6 +243,7 @@ impl Session {
                     return;
                 }
                 self.results.restore_items(items);
+                self.selection.forget_anchor();
                 let (selected, launcher) = std::mem::take(&mut self.kept_paths);
                 self.selected = selected.and_then(|p| self.results.position_of(&p));
                 self.launcher_sel = launcher.and_then(|p| self.results.position_of(&p)).unwrap_or(0);
@@ -276,6 +286,7 @@ impl Session {
             self.state = SearchState::Idle;
             self.results.clear();
             self.selected = None;
+            self.selection.clear();
             self.pending_open = None;
             return;
         }
@@ -293,6 +304,7 @@ impl Session {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.generation += 1;
         self.filter = Some(filter.clone());
+        self.selection.clear();
         self.message = None;
         self.state = SearchState::Running { since: Instant::now() };
         if self.kind() == Some(Kind::Walk) {
@@ -383,6 +395,19 @@ impl Session {
         let indices = self.results.missing(wanted);
         if !indices.is_empty() {
             self.outbox.push(Request::Rows { view: self.results.view, indices });
+        }
+    }
+
+    /// A click on a row: the row gets the keyboard cursor. A plain click toggles the row in the
+    /// selection. A Shift+click adds the rows from the anchor. A row that is not loaded is not
+    /// selected.
+    pub fn click_row(&mut self, index: usize, shift: bool) {
+        self.selected = Some(index);
+        let results = &self.results;
+        if shift {
+            self.selection.select_range(index, |i| results.get(i));
+        } else if let Some(item) = results.get(index) {
+            self.selection.toggle(index, item);
         }
     }
 
@@ -829,5 +854,78 @@ mod tests {
         assert!(!s.click_sort(SortKey::Size));
         assert!(s.message.is_some() && s.sort.is_none() && s.outbox.iter().all(|r| !matches!(r, Request::Sort { .. })));
         assert!(s.click_sort(SortKey::Name), "name sort has no limit");
+    }
+
+    fn selected_paths(s: &Session) -> Vec<String> {
+        s.selection.entries().into_iter().map(|(p, _)| p).collect()
+    }
+
+    /// Five rows of view 3, and row 2 is not loaded.
+    fn session_with_rows() -> (Session, QueryState) {
+        let (mut s, q) = running_mft("a");
+        s.on_event(searched(s.generation, 3, 5), &q);
+        s.on_event(rows_event(3, &[(0, r"C:\a"), (1, r"C:\b"), (3, r"C:\d"), (4, r"C:\e")]), &q);
+        (s, q)
+    }
+
+    #[test]
+    fn a_click_toggles_the_row_and_moves_the_cursor() {
+        let (mut s, _) = session_with_rows();
+        s.click_row(1, false);
+        assert_eq!((s.selected, selected_paths(&s)), (Some(1), vec![r"C:\b".to_string()]));
+        s.click_row(3, false);
+        assert_eq!(selected_paths(&s), [r"C:\b", r"C:\d"]);
+        s.click_row(1, false);
+        assert_eq!((s.selected, selected_paths(&s)), (Some(1), vec![r"C:\d".to_string()]), "the cursor moves also on removal");
+    }
+
+    #[test]
+    fn a_shift_click_selects_the_loaded_rows_of_the_range() {
+        let (mut s, _) = session_with_rows();
+        s.click_row(0, false);
+        s.click_row(4, true);
+        assert_eq!(selected_paths(&s), [r"C:\a", r"C:\b", r"C:\d", r"C:\e"], "row 2 is not loaded");
+        assert_eq!(s.selected, Some(4));
+    }
+
+    #[test]
+    fn a_click_on_a_row_that_is_not_loaded_moves_only_the_cursor() {
+        let (mut s, _) = session_with_rows();
+        s.click_row(2, false);
+        assert_eq!(s.selected, Some(2));
+        assert!(s.selection.is_empty());
+    }
+
+    #[test]
+    fn a_new_search_a_new_scope_and_new_results_clear_the_selection_and_a_sort_keeps_it() {
+        let (mut s, q) = session_with_rows();
+        s.click_row(0, false);
+        s.click_row(1, false);
+        s.sort = Some(Sort { key: SortKey::Name, ascending: true });
+        s.on_event(Event::Sorted { gen: s.generation, view: 4, skipped: false }, &q);
+        assert_eq!(selected_paths(&s), [r"C:\a", r"C:\b"], "a sort keeps it");
+        s.start_search(&query("ab"));
+        assert!(s.selection.is_empty(), "a new search");
+        s.on_event(searched(s.generation, 5, 5), &q);
+        s.on_event(rows_event(5, &[(0, r"C:\a")]), &q);
+        s.click_row(0, false);
+        s.on_event(searched(s.generation, 6, 5), &q);
+        assert!(s.selection.is_empty(), "new results");
+        s.click_row(0, false);
+        s.reset_for_scope(2, &q);
+        assert!(s.selection.is_empty(), "a new scope");
+        let (mut s, _) = session_with_rows();
+        s.click_row(0, false);
+        s.start_search(&query(""));
+        assert!(s.selection.is_empty(), "an empty query clears the results");
+    }
+
+    #[test]
+    fn a_query_that_does_not_compile_keeps_the_selection_of_the_shown_results() {
+        let (mut s, _) = session_with_rows();
+        s.click_row(0, false);
+        s.start_search(&invalid_regex("a("));
+        assert!(s.filter_error.is_some());
+        assert_eq!(selected_paths(&s), [r"C:\a"], "the results did not change");
     }
 }

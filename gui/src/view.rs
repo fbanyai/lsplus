@@ -48,6 +48,10 @@ impl App {
         egui::Panel::top("title").frame(title).show(ui, |ui| self.title_bar(ui));
         let status = Frame::new().fill(YELLOW).stroke(theme::border()).inner_margin(Margin::symmetric(14, 6));
         egui::Panel::bottom("status").frame(status).show(ui, |ui| self.status_bar(ui));
+        if !self.core.selection.is_empty() {
+            let summary = Frame::new().fill(WHITE).stroke(theme::border()).inner_margin(Margin::symmetric(14, 6));
+            egui::Panel::bottom("selection").frame(summary).show(ui, |ui| self.selection_bar(ui));
+        }
         let body = Frame::new().fill(theme::PAPER).inner_margin(Margin::same(14));
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
             self.search_area(ui);
@@ -281,6 +285,7 @@ impl App {
         let sort = self.core.sort;
         let filter = self.core.filter.clone();
         let file_ops = self.file_op_enabled();
+        let shift = ui.input(|i| i.modifiers.shift);
         let now = now_filetime();
         let mut builder = TableBuilder::new(ui)
             .id_salt("results")
@@ -301,6 +306,8 @@ impl App {
         let mut from_menu = false;
         let mut menu_opened = None;
         let results = &self.core.results;
+        let selection = &self.core.selection;
+        let restricted = &self.restricted;
         builder
             .header(HEADER_HEIGHT, |mut header| {
                 for key in [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Modified] {
@@ -314,13 +321,20 @@ impl App {
                 body.rows(ROW_HEIGHT, shown, |mut row| {
                     let index = row.index();
                     visible.push(index);
-                    let is_selected = selected == Some(index);
+                    let is_cursor = selected == Some(index);
+                    let is_selected = results.get(index).is_some_and(|item| selection.contains(&item.path));
                     row.set_selected(is_selected);
                     let fg = if is_selected { WHITE } else { BLACK };
                     match results.get(index) {
                         Some(item) => {
                             let hit = filter.as_ref().and_then(|f| f.matcher.find(item.name()));
                             row.col(|ui| {
+                                if is_cursor {
+                                    // The keyboard cursor: a thin bar at the left edge of the row.
+                                    let cell = ui.max_rect();
+                                    let bar = egui::Rect::from_min_size(cell.left_top(), egui::vec2(4.0, cell.height()));
+                                    ui.painter().rect_filled(bar, 0.0, YELLOW);
+                                }
                                 badge(ui, item.attrs, item.name());
                                 let font = FontId::new(15.0, egui::FontFamily::Proportional);
                                 ui.add(egui::Label::new(highlight_job(item.name(), hit, &font, fg)).truncate());
@@ -348,7 +362,7 @@ impl App {
                     }
                     let response = row.response();
                     if response.clicked() {
-                        clicked = Some(index);
+                        clicked = Some((index, shift));
                     }
                     // A double-click on the path column opens the folder, not the entry.
                     if response.double_clicked() && action.is_none() {
@@ -359,6 +373,10 @@ impl App {
                         menu_opened = Some(results.get(index).map(|item| item.path.clone()));
                     }
                     response.context_menu(|ui| {
+                        // A row of the selection acts on the whole selection: the plan skips the
+                        // restricted entries. A row alone is blocked when it is restricted.
+                        let single = results.get(index).filter(|item| !selection.contains(&item.path));
+                        let block = single.and_then(|item| restricted.source_block(&item.path));
                         for (label, choice, enabled) in [
                             ("Open", RowAction::Open, true),
                             ("Open folder", RowAction::OpenFolder, true),
@@ -368,7 +386,13 @@ impl App {
                             ("Move to...", RowAction::Move, file_ops),
                             ("Delete", RowAction::Delete, file_ops),
                         ] {
-                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            let blocked = block.as_ref().filter(|_| matches!(choice, RowAction::Move | RowAction::Delete));
+                            let response = ui.add_enabled(enabled && blocked.is_none(), egui::Button::new(label));
+                            let response = match blocked {
+                                Some(path) => response.on_disabled_hover_text(format!("Restricted: {path}")),
+                                None => response,
+                            };
+                            if response.clicked() {
                                 action = Some((index, choice));
                                 from_menu = true;
                                 ui.close();
@@ -391,9 +415,8 @@ impl App {
         if let Some(key) = header_click {
             self.click_sort(key);
         }
-        if let Some(index) = clicked {
-            self.core.selected = Some(index);
-            self.focus_search = true;
+        if let Some((index, shift)) = clicked {
+            self.click_row(index, shift);
         }
         match action {
             Some((index, RowAction::Open)) => self.open_row(index, false),
@@ -405,6 +428,29 @@ impl App {
             Some((index, RowAction::Delete)) => self.delete_row(index),
             None => {}
         }
+    }
+
+    /// The summary of the selected rows, with the batch buttons.
+    fn selection_bar(&mut self, ui: &mut Ui) {
+        let restricted = self.core.selection.restricted_count(&self.restricted);
+        let text = self.core.selection.summary().text(restricted);
+        let file_ops = self.file_op_enabled();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).font(FontId::new(15.0, black_family())));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if solid_button(ui, "Clear", WHITE, BLACK).clicked() {
+                    self.core.selection.clear();
+                }
+                ui.add_enabled_ui(file_ops, |ui| {
+                    if solid_button(ui, "Delete", RED, WHITE).clicked() {
+                        self.delete_selected();
+                    }
+                    if solid_button(ui, "Move to...", WHITE, BLACK).clicked() {
+                        self.move_selected();
+                    }
+                });
+            });
+        });
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportCommand};
@@ -15,13 +16,25 @@ use crate::engine::{Engine, Event, Kind, Request};
 use crate::instance::{Guard, Message as InstanceMessage};
 use crate::launcher::Launcher;
 use crate::query::QueryState;
+use crate::restricted::Restricted;
 use crate::results::SortKey;
+use crate::selection::Plan;
 use crate::session::{Message, Phase, SearchState, Session};
 use crate::theme;
 use crate::tray::{Command, Tray};
 
 /// A search starts this long after the last change of the query (MFT mode).
 const DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// How a move or a delete ended.
+enum FileOpEnd {
+    /// The user cancelled a dialog: nothing ran.
+    Cancelled,
+    /// The job was refused before it ran: nothing changed.
+    Refused(String),
+    /// The job ran. It can have changed the disk, also when it failed or was cancelled.
+    Ran { text: String, error: bool },
+}
 
 pub struct App {
     pub(crate) ctx: egui::Context,
@@ -45,8 +58,10 @@ pub struct App {
     /// Messages from later instances.
     instance_events: Option<Receiver<InstanceMessage>>,
     picker: Option<Receiver<Option<PathBuf>>>,
-    /// The running move or delete. `Ok(true)`: the disk changed.
-    file_op: Option<Receiver<Result<bool, String>>>,
+    /// The running move or delete.
+    file_op: Option<Receiver<FileOpEnd>>,
+    /// The paths that Move and Delete refuse.
+    pub(crate) restricted: Arc<Restricted>,
     /// The path of the row that the open context menu belongs to.
     pub(crate) menu_path: Option<String>,
     pub(crate) focus_search: bool,
@@ -90,6 +105,7 @@ impl App {
         core.notices = notices;
         core.message = args.error.map(|text| Message { text, error: true });
         let (local_sender, local_events) = mpsc::channel();
+        let restricted = Arc::new(Restricted::new(&config.restricted_trees, &config.restricted_entries));
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             engine,
@@ -109,6 +125,7 @@ impl App {
             instance_events,
             picker: None,
             file_op: None,
+            restricted,
             menu_path: None,
             focus_search: true,
             chip_focus: None,
@@ -307,6 +324,12 @@ impl App {
         self.core.click_sort(key);
     }
 
+    /// A click on a row: the cursor goes there, and the row joins or leaves the selection.
+    pub(crate) fn click_row(&mut self, index: usize, shift: bool) {
+        self.core.click_row(index, shift);
+        self.focus_search = true;
+    }
+
     pub(crate) fn request_rows(&mut self, wanted: impl Iterator<Item = usize>) {
         self.core.request_rows(wanted);
     }
@@ -357,56 +380,101 @@ impl App {
         same_entry(self.core.results.get(index), self.menu_path.as_deref())
     }
 
-    /// Asks for a destination folder, then moves the row there.
+    /// The entries for a row action: the whole selection when the row is in it, else the row alone.
+    fn action_entries(&mut self, index: usize) -> Option<Vec<(String, u32)>> {
+        let Some(item) = self.core.results.get(index) else {
+            self.error("The row is not loaded yet");
+            return None;
+        };
+        if self.core.selection.contains(&item.path) {
+            Some(self.core.selection.entries())
+        } else {
+            Some(vec![(item.path.clone(), item.attrs)])
+        }
+    }
+
     pub(crate) fn move_row(&mut self, index: usize) {
-        self.start_file_op(index, |path, _| {
-            let title = format!("Move {} to this folder", path.display());
+        if let Some(entries) = self.action_entries(index) {
+            self.move_entries(&entries);
+        }
+    }
+
+    pub(crate) fn delete_row(&mut self, index: usize) {
+        if let Some(entries) = self.action_entries(index) {
+            self.delete_entries(&entries);
+        }
+    }
+
+    pub(crate) fn move_selected(&mut self) {
+        let entries = self.core.selection.entries();
+        self.move_entries(&entries);
+    }
+
+    pub(crate) fn delete_selected(&mut self) {
+        let entries = self.core.selection.entries();
+        self.delete_entries(&entries);
+    }
+
+    /// The plan for `entries`. `None` when a job runs, or when the plan has no target.
+    fn plan_for(&mut self, entries: &[(String, u32)]) -> Option<Plan> {
+        if self.file_op.is_some() {
+            return None;
+        }
+        let plan = Plan::build(entries, &self.restricted);
+        if plan.targets.is_empty() {
+            let skipped = plan.skipped_text().map(|t| format!(" Skipped: {t}.")).unwrap_or_default();
+            self.error(format!("Nothing to move or delete.{skipped}"));
+            return None;
+        }
+        Some(plan)
+    }
+
+    /// Asks for a destination folder, then moves the entries there.
+    fn move_entries(&mut self, entries: &[(String, u32)]) {
+        let Some(plan) = self.plan_for(entries) else {
+            return;
+        };
+        let restricted = self.restricted.clone();
+        let title = match plan.targets.as_slice() {
+            [one] => format!("Move {} to this folder", one.display()),
+            many => format!("Move {} entries to this folder", many.len()),
+        };
+        self.run_file_op(move || {
             let Some(dest) = rfd::FileDialog::new().set_title(title).pick_folder() else {
-                return Ok(false);
+                return FileOpEnd::Cancelled;
             };
-            shell_move(&path, &dest).map_err(|e| e.to_string())
+            if let Some(problem) = plan.destination_problem(&dest.to_string_lossy(), &restricted) {
+                return FileOpEnd::Refused(problem);
+            }
+            ran(&plan, "Moved", shell_move(&plan.targets, &dest))
         });
     }
 
-    /// Asks for a confirmation, then sends the row to the Recycle Bin.
-    pub(crate) fn delete_row(&mut self, index: usize) {
-        self.start_file_op(index, |path, is_dir| {
-            let what = if is_dir { "folder and all its contents" } else { "file" };
+    /// Asks for a confirmation, then sends the entries to the Recycle Bin.
+    fn delete_entries(&mut self, entries: &[(String, u32)]) {
+        let Some(plan) = self.plan_for(entries) else {
+            return;
+        };
+        self.run_file_op(move || {
             let answer = rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Warning)
                 .set_title("Delete")
-                .set_description(format!("Move this {what} to the Recycle Bin?\n\n{}", path.display()))
+                .set_description(plan.delete_prompt())
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show();
             if answer != rfd::MessageDialogResult::Yes {
-                return Ok(false);
+                return FileOpEnd::Cancelled;
             }
-            shell_recycle(&path).map_err(|e| e.to_string())
+            ran(&plan, "Deleted", shell_recycle(&plan.targets))
         });
     }
 
-    /// Runs `op` for the row on its own thread, because its dialogs and a long move block.
-    /// One operation runs at a time. `op` gets the path and `true` for a directory. It returns
-    /// `Ok(false)` when the user cancelled.
-    fn start_file_op(&mut self, index: usize, op: impl FnOnce(PathBuf, bool) -> Result<bool, String> + Send + 'static) {
-        if self.file_op.is_some() {
-            return;
-        }
-        let Some(item) = self.core.results.get(index) else {
-            self.error("The row is not loaded yet");
-            return;
-        };
-        let (path, is_dir) = match file_op_target(item) {
-            Ok(target) => target,
-            Err(reason) => {
-                self.error(reason);
-                return;
-            }
-        };
+    /// Runs `op` on its own thread, because its dialogs and a long move block. One job runs at a time.
+    fn run_file_op(&mut self, op: impl FnOnce() -> FileOpEnd + Send + 'static) {
         let (tx, rx) = mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(op(path, is_dir));
+            let _ = tx.send(op());
             ctx.request_repaint();
         });
         self.file_op = Some(rx);
@@ -418,16 +486,19 @@ impl App {
             return;
         };
         match rx.try_recv() {
-            Ok(result) => {
+            Ok(end) => {
                 self.file_op = None;
-                match result {
-                    Ok(true) => {
+                match end {
+                    FileOpEnd::Cancelled => {}
+                    FileOpEnd::Refused(text) => self.error(text),
+                    FileOpEnd::Ran { text, error } => {
+                        self.core.selection.clear();
                         // This request goes out before the search of `start_search`.
                         self.engine.send(Request::DiskChanged);
                         self.start_search();
+                        // A new search clears the message, so this one comes after it.
+                        self.core.message = Some(Message { text, error });
                     }
-                    Ok(false) => {}
-                    Err(e) => self.error(e),
                 }
             }
             Err(TryRecvError::Disconnected) => self.file_op = None,
@@ -501,6 +572,15 @@ impl App {
     }
 }
 
+/// The end of a job that ran: the text for the status bar.
+fn ran(plan: &Plan, verb: &str, result: Result<bool, impl std::fmt::Display>) -> FileOpEnd {
+    match result {
+        Ok(true) => FileOpEnd::Ran { text: plan.done_text(verb), error: false },
+        Ok(false) => FileOpEnd::Ran { text: "Cancelled: some entries may already be done".to_string(), error: false },
+        Err(e) => FileOpEnd::Ran { text: e.to_string(), error: true },
+    }
+}
+
 /// The folder to search from a row: the row itself for a directory, else the folder that holds it.
 fn row_folder(item: &Item) -> &str {
     if entry_type(item.attrs) == EntryType::Dir {
@@ -513,16 +593,6 @@ fn row_folder(item: &Item) -> &str {
 /// `true` when `item` is the entry with the path `opened`.
 fn same_entry(item: Option<&Item>, opened: Option<&str>) -> bool {
     matches!((item, opened), (Some(item), Some(path)) if item.path == path)
-}
-
-/// The path to move or delete, and `true` for a directory. The row shows U+FFFD for a part of
-/// a name that is not valid Unicode. The real name is different, so that path could name a
-/// different entry: it is refused.
-fn file_op_target(item: &Item) -> Result<(PathBuf, bool), &'static str> {
-    if item.path.contains(char::REPLACEMENT_CHARACTER) {
-        return Err("This name is not valid Unicode: move or delete it in Explorer");
-    }
-    Ok((PathBuf::from(&item.path), entry_type(item.attrs) == EntryType::Dir))
 }
 
 impl eframe::App for App {
@@ -570,17 +640,5 @@ mod tests {
         assert!(!same_entry(Some(&b), Some(r"C:\a.txt")), "the rows moved");
         assert!(!same_entry(None, Some(r"C:\a.txt")), "the row is not loaded");
         assert!(!same_entry(Some(&a), None), "no menu was opened");
-    }
-
-    #[test]
-    fn a_name_that_is_not_valid_unicode_is_not_a_file_operation_target() {
-        let lossy = Item::new("C:\\data\\\u{FFFD}x.txt".into(), 0, None);
-        assert!(file_op_target(&lossy).unwrap_err().contains("not valid Unicode"));
-        let in_folder = Item::new("C:\\da\u{FFFD}ta\\x.txt".into(), 0, None);
-        assert!(file_op_target(&in_folder).is_err(), "also in a folder name");
-        let dir = Item::new(r"C:\data".into(), attr::DIRECTORY, None);
-        assert_eq!(file_op_target(&dir), Ok((PathBuf::from(r"C:\data"), true)));
-        let file = Item::new(r"C:\data\x.txt".into(), 0, None);
-        assert_eq!(file_op_target(&file), Ok((PathBuf::from(r"C:\data\x.txt"), false)));
     }
 }

@@ -7,6 +7,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::query::PatternMode;
+use crate::restricted::{default_entries, default_trees, env_var};
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
 
@@ -17,11 +18,22 @@ pub struct Config {
     pub scope: Option<String>,
     pub mode: PatternMode,
     pub hotkey: String,
+    /// Folders that Move and Delete refuse, with everything inside them. A missing key gives the
+    /// system folders. An empty list means no such restriction.
+    pub restricted_trees: Vec<String>,
+    /// Entries that Move and Delete refuse, without what is inside them.
+    pub restricted_entries: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { scope: None, mode: PatternMode::default(), hotkey: DEFAULT_HOTKEY.to_string() }
+        Self {
+            scope: None,
+            mode: PatternMode::default(),
+            hotkey: DEFAULT_HOTKEY.to_string(),
+            restricted_trees: default_trees(env_var),
+            restricted_entries: default_entries(env_var),
+        }
     }
 }
 
@@ -99,7 +111,13 @@ mod tests {
         let loaded = load_with(Some(dir.clone().into_os_string()));
         let path = loaded.path.clone().unwrap();
         assert_eq!(path, dir.join("lsplus").join("gui.json"));
-        let config = Config { scope: Some(r"D:\Projetos".into()), mode: PatternMode::Regex, hotkey: "Ctrl+Shift+F".into() };
+        let config = Config {
+            scope: Some(r"D:\Projetos".into()),
+            mode: PatternMode::Regex,
+            hotkey: "Ctrl+Shift+F".into(),
+            restricted_trees: vec![r"D:\Keep".into()],
+            restricted_entries: Vec::new(),
+        };
         config.save(&path).unwrap();
         let again = load_with(Some(dir.clone().into_os_string()));
         assert_eq!(again.config, config);
@@ -141,6 +159,34 @@ mod tests {
         assert_eq!(loaded.config.scope.as_deref(), Some(r"C:\"));
         assert_eq!(loaded.config.hotkey, DEFAULT_HOTKEY);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn load_text(name: &str, text: &str) -> Config {
+        let dir = temp_dir(name);
+        let path = path_in(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let loaded = load_with(Some(dir.clone().into_os_string()));
+        assert!(loaded.message.is_none(), "{:?}", loaded.message);
+        std::fs::remove_dir_all(dir).unwrap();
+        loaded.config
+    }
+
+    #[test]
+    fn missing_restricted_keys_give_the_defaults() {
+        let config = load_text("restricted-missing", r#"{"scope": "C:\\"}"#);
+        assert_eq!(config.restricted_trees, default_trees(env_var));
+        assert_eq!(config.restricted_entries, default_entries(env_var));
+        // An old file can set one key: the other one still gets its default.
+        let config = load_text("restricted-one", r#"{"restricted_trees": ["D:\\Keep"]}"#);
+        assert_eq!(config.restricted_trees, [r"D:\Keep"]);
+        assert_eq!(config.restricted_entries, default_entries(env_var));
+    }
+
+    #[test]
+    fn empty_restricted_lists_stay_empty() {
+        let config = load_text("restricted-empty", r#"{"restricted_trees": [], "restricted_entries": []}"#);
+        assert!(config.restricted_trees.is_empty() && config.restricted_entries.is_empty());
     }
 
     #[test]

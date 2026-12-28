@@ -199,21 +199,27 @@ pub fn shell_reveal(path: &Path) -> Result<(), NtfsError> {
     cmd.spawn().map(drop).map_err(|e| io_error("explorer.exe", &path.to_string_lossy(), &e))
 }
 
-/// Sends a file or a directory to the Recycle Bin. `Ok(false)` means that the user cancelled.
-/// The caller asks for the confirmation. The shell still warns when the entry cannot go to the
-/// Recycle Bin and would be deleted permanently.
-pub fn shell_recycle(path: &Path) -> Result<bool, NtfsError> {
-    file_operation(FO_DELETE, path, None, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)
+/// Sends files and directories to the Recycle Bin in one call. `Ok(false)` means that the user
+/// cancelled. The caller asks for the confirmation. The shell still warns when an entry cannot go
+/// to the Recycle Bin and would be deleted permanently. One bad path refuses the whole call.
+pub fn shell_recycle(paths: &[PathBuf]) -> Result<bool, NtfsError> {
+    file_operation(FO_DELETE, paths, None, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)
 }
 
-/// Moves a file or a directory into the directory `dest_dir`. `Ok(false)` means that the user
-/// cancelled. The shell asks before it replaces an entry with the same name.
-pub fn shell_move(path: &Path, dest_dir: &Path) -> Result<bool, NtfsError> {
-    file_operation(FO_MOVE, path, Some(dest_dir), FOF_ALLOWUNDO)
+/// Moves files and directories into the directory `dest_dir` in one call. `Ok(false)` means that
+/// the user cancelled. The shell asks before it replaces an entry with the same name. One bad
+/// path refuses the whole call.
+pub fn shell_move(paths: &[PathBuf], dest_dir: &Path) -> Result<bool, NtfsError> {
+    file_operation(FO_MOVE, paths, Some(dest_dir), FOF_ALLOWUNDO)
 }
 
-/// One absolute path as a `SHFileOperationW` list: the path, then two NULs. The shell reads a
-/// relative path against its own directory and does not read the `\\?\` prefix, so both are errors.
+/// Checks that the Windows shell can act on `path` as it is written. The shell reads a relative
+/// path against its own directory and does not read the `\\?\` prefix, so both are errors.
+pub fn file_op_supported(path: &Path) -> Result<(), NtfsError> {
+    file_op_list("SHFileOperationW", path).map(drop)
+}
+
+/// One absolute path as an entry of a `SHFileOperationW` list: the path and one NUL.
 fn file_op_list(op: &'static str, path: &Path) -> Result<Vec<u16>, NtfsError> {
     let shown = shell_path(path);
     let refuse =
@@ -228,16 +234,28 @@ fn file_op_list(op: &'static str, path: &Path) -> Result<Vec<u16>, NtfsError> {
     if shown.iter().any(|part| part.to_string_lossy().ends_with(['.', ' '])) {
         return Err(refuse("the Windows shell cannot handle a name that ends with a dot or a space"));
     }
-    let mut list = wide(shown.as_os_str());
-    list.push(0);
-    Ok(list)
+    Ok(wide(shown.as_os_str()))
 }
 
-/// Calls `SHFileOperationW` for one entry. Errors come back as a result, not as a shell dialog.
-fn file_operation(func: u32, path: &Path, dest: Option<&Path>, flags: u16) -> Result<bool, NtfsError> {
+/// Calls `SHFileOperationW` once for all entries. Errors come back as a result, not as a shell
+/// dialog. Every path is checked before the call, so one bad path changes nothing.
+fn file_operation(func: u32, paths: &[PathBuf], dest: Option<&Path>, flags: u16) -> Result<bool, NtfsError> {
     let op_name = "SHFileOperationW";
-    let from = file_op_list(op_name, path)?;
-    let to = dest.map(|d| file_op_list(op_name, d)).transpose()?;
+    let Some(first) = paths.first() else {
+        return Err(NtfsError::Win32 { op: op_name, target: String::new(), code: 0, message: "no path was given".to_string() });
+    };
+    let mut from = Vec::new();
+    for path in paths {
+        from.extend(file_op_list(op_name, path)?);
+    }
+    from.push(0);
+    let to = dest
+        .map(|d| {
+            let mut list = file_op_list(op_name, d)?;
+            list.push(0);
+            Ok::<_, NtfsError>(list)
+        })
+        .transpose()?;
     let mut op = SHFILEOPSTRUCTW {
         wFunc: func,
         pFrom: PCWSTR(from.as_ptr()),
@@ -254,7 +272,8 @@ fn file_operation(func: u32, path: &Path, dest: Option<&Path>, flags: u16) -> Re
     if code == 0 {
         return Ok(true);
     }
-    Err(NtfsError::Win32 { op: op_name, target: path.to_string_lossy().into_owned(), code: code as u32, message: file_op_message(code) })
+    // The shell does not say which entry failed: the error names the first path.
+    Err(NtfsError::Win32 { op: op_name, target: first.to_string_lossy().into_owned(), code: code as u32, message: file_op_message(code) })
 }
 
 /// The text for a `SHFileOperationW` error. Codes 0x71 to 0x88 are `DE_*` values of the shell,
@@ -415,7 +434,7 @@ mod tests {
         let source = dir.join("a b, c.txt");
         std::fs::write(&source, "content").unwrap();
         std::fs::write(dir.join("other.txt"), "x").unwrap();
-        assert!(shell_move(&source, &dir.join("dest")).unwrap());
+        assert!(shell_move(std::slice::from_ref(&source), &dir.join("dest")).unwrap());
         assert!(!source.exists(), "the source is gone");
         assert_eq!(std::fs::read_to_string(dir.join(r"dest\a b, c.txt")).unwrap(), "content");
         assert!(dir.join("other.txt").exists(), "only the named entry moves");
@@ -427,41 +446,80 @@ mod tests {
         let dir = scratch("refuse");
         let file = dir.join("keep.txt");
         std::fs::write(&file, "x").unwrap();
-        let err = shell_move(Path::new("keep.txt"), &dir.join("dest")).unwrap_err();
+        let err = shell_move(&[PathBuf::from("keep.txt")], &dir.join("dest")).unwrap_err();
         assert!(err.to_string().contains("not absolute"), "{err}");
-        let err = shell_recycle(Path::new(r"..\keep.txt")).unwrap_err();
+        let err = shell_recycle(&[PathBuf::from(r"..\keep.txt")]).unwrap_err();
         assert!(err.to_string().contains("not absolute"), "{err}");
         let long = dir.join("d".repeat(200)).join("e".repeat(200));
-        let err = shell_recycle(Path::new(&format!(r"\\?\{}", long.display()))).unwrap_err();
+        let err = shell_recycle(&[PathBuf::from(format!(r"\\?\{}", long.display()))]).unwrap_err();
         assert!(err.to_string().contains("too long"), "{err}");
         // `report.` and `report` both exist. The shell would act on `report` for the name `report.`.
         let plain = dir.join("report");
         std::fs::write(&plain, "plain").unwrap();
         std::fs::write(format!(r"\\?\{}\report.", dir.display()), "dot").unwrap();
         for bad in ["report.", "report ", r"sub.\file.txt", r"sub \file.txt"] {
-            let err = shell_recycle(&dir.join(bad)).unwrap_err();
+            let err = shell_recycle(&[dir.join(bad)]).unwrap_err();
             assert!(err.to_string().contains("dot or a space"), "{bad}: {err}");
-            let err = shell_move(&dir.join(bad), &dir.join("dest")).unwrap_err();
+            let err = shell_move(&[dir.join(bad)], &dir.join("dest")).unwrap_err();
             assert!(err.to_string().contains("dot or a space"), "{bad}: {err}");
         }
         assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain", "the entry without the dot stays");
         assert!(!dir.join(r"dest\report").exists());
-        assert!(shell_move(&dir.join("missing.txt"), &dir.join("dest")).is_err(), "a missing source is an error");
-        assert!(shell_recycle(&dir.join("missing.txt")).is_err(), "a missing entry is an error");
+        assert!(shell_move(&[dir.join("missing.txt")], &dir.join("dest")).is_err(), "a missing source is an error");
+        assert!(shell_recycle(&[dir.join("missing.txt")]).is_err(), "a missing entry is an error");
         assert!(file.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Run by hand: it leaves one small file in the Recycle Bin of the user.
     #[test]
-    #[ignore = "puts a file in the Recycle Bin"]
-    fn recycle_removes_only_the_named_entry() {
+    fn move_takes_many_entries_in_one_call_and_leaves_the_others() {
+        let dir = scratch("move-many");
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("inner.txt"), "inner").unwrap();
+        std::fs::write(dir.join("one.txt"), "1").unwrap();
+        std::fs::write(dir.join("three.txt"), "3").unwrap();
+        assert!(shell_move(&[dir.join("one.txt"), folder.clone()], &dir.join("dest")).unwrap());
+        assert!(!dir.join("one.txt").exists() && !folder.exists());
+        assert_eq!(std::fs::read_to_string(dir.join(r"dest\one.txt")).unwrap(), "1");
+        assert_eq!(std::fs::read_to_string(dir.join(r"dest\folder\inner.txt")).unwrap(), "inner");
+        assert!(dir.join("three.txt").exists(), "the entry that was not named stays");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_batch_with_one_bad_path_changes_nothing_and_names_that_path() {
+        let dir = scratch("batch-bad");
+        std::fs::write(dir.join("good.txt"), "x").unwrap();
+        let bad = dir.join("bad.");
+        let err = shell_move(&[dir.join("good.txt"), bad.clone()], &dir.join("dest")).unwrap_err();
+        assert!(err.to_string().contains("dot or a space") && err.to_string().contains("bad."), "{err}");
+        let err = shell_recycle(&[dir.join("good.txt"), bad.clone()]).unwrap_err();
+        assert!(err.to_string().contains("bad."), "{err}");
+        assert!(dir.join("good.txt").exists() && !dir.join(r"dest\good.txt").exists());
+        assert!(file_op_supported(&dir.join("good.txt")).is_ok());
+        assert!(file_op_supported(&bad).is_err());
+        assert!(file_op_supported(Path::new("relative.txt")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_batch_is_an_error() {
+        assert!(shell_move(&[], Path::new(r"C:\")).is_err());
+        assert!(shell_recycle(&[]).is_err());
+    }
+
+    /// Run by hand: it leaves two small files in the Recycle Bin of the user.
+    #[test]
+    #[ignore = "puts files in the Recycle Bin"]
+    fn recycle_removes_only_the_named_entries() {
         let dir = scratch("recycle");
-        let file = dir.join("gone.txt");
-        std::fs::write(&file, "x").unwrap();
+        let (a, b) = (dir.join("gone-a.txt"), dir.join("gone-b.txt"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
         std::fs::write(dir.join("stay.txt"), "x").unwrap();
-        assert!(shell_recycle(&file).unwrap());
-        assert!(!file.exists());
+        assert!(shell_recycle(&[a.clone(), b.clone()]).unwrap());
+        assert!(!a.exists() && !b.exists());
         assert!(dir.join("stay.txt").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
