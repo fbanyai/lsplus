@@ -12,6 +12,7 @@ A fast `ls` and `find` for Windows. With administrator rights, it reads the NTFS
 <p align="center"><em>Type a part of a name and get each match on the drive, with its folder, size and date. The same search runs from the command line.</em></p>
 
 - **Fast**: a recursive search reads the MFT of the volume in one pass. With `--cache`, a repeated search over 5.7 million entries takes about 1 second.
+- **Live results**: matches show while the scan runs. On a volume with 1.77 million entries, the first `*.md` match came after 30 ms, and the full scan took 9 seconds.
 - **Familiar**: `lsplus` lists a directory like `ls`. `lsplus -r C:\ report` searches like `find` or `locate`. `-l` prints like `ls -l` and `ls -lR`.
 - **Flexible matching**: substring with smart case, glob (`*.rs`), regex, full-path matching, and filters for type, extension, size and time.
 - **Script-friendly**: NDJSON, CSV, NUL-separated output, `--count`, and clear exit codes.
@@ -277,7 +278,16 @@ Use `--require-mft` to make each of these cases an error (exit code 2).
 
 The MFT enumeration does not give the size or the timestamps. lsplus gets them only when the output (`-l`, `--json`, `--csv`), the sort (`--sort size|mtime`) or a filter (`--size`, `--newer`, `--older`) needs them. It gets them only for the entries that pass the name and type filters, in parallel, with `OpenFileById`.
 
-The MFT engine prints each match during the scan, when its full path is known. An entry can come before its folders in MFT order. lsplus then asks Windows for each missing folder, one time, so that the match prints at once. These lookups have a time limit (100 ms plus 5% of the scan time); after it, an entry waits for its folders. If a folder is renamed or moved during the scan, a match that is already printed keeps the old path. Orphans print at the end. `--sort`, `--reverse`, `--count`, and `-l` without `-r` wait for the end of the scan. With a good `--cache` file, there is no scan. When the search ran during the scan, `--stats` shows the phases "index and search" and, if lsplus read sizes or times, "metadata during the scan". The line "folder lookups during the scan" gives the number of lookups and their time.
+### Live results
+
+The MFT engine prints each match during the scan, when its full path is known.
+
+- **Late folders**: an entry can come before its folders in MFT order. lsplus then asks Windows for each missing folder, one time, so that the match prints at once. These lookups have a time limit (100 ms plus 5% of the scan time). After it, an entry waits for its folders.
+- **Changes during the scan**: if a folder is renamed or moved, a match that is already printed keeps the old path.
+- **Orphans**: they print at the end.
+- **Options that wait for the end of the scan**: `--sort`, `--reverse`, `--count`, and `-l` without `-r`.
+- **Cache**: with a good `--cache` file, there is no scan.
+- **`--stats`**: it shows the phase "index and search" and, if lsplus read sizes or times, "metadata during the scan". The line "folder lookups during the scan" gives the number of lookups and their time.
 
 ### Cache
 
@@ -401,6 +411,14 @@ The MFT tests need an elevated prompt. They are marked `#[ignore]`. To run them:
 cargo test --test mft -- --ignored --test-threads=1
 ```
 
+Without elevation, they fail at once. They check these points:
+
+- The MFT engine and the directory walk give the same entries, sizes and times for the same tree.
+- A file that changes during the scan is found.
+- The matches printed during the scan are complete and not repeated.
+- The folder lookups during the scan agree with the scan records.
+- `--cache` and a live index follow the USN journal: create, rename, delete and hard link removal, also with a parent path longer than MAX_PATH. These tests use a temporary `LOCALAPPDATA`, so they do not change your real cache.
+
 GitHub Actions runs the lint and the tests on each push to `dev` and `main` and on each pull request (`.github/workflows/ci.yml`).
 
 To publish a release, push a version tag that agrees with the version in the two `Cargo.toml` files:
@@ -411,8 +429,6 @@ git push origin v0.1.0
 ```
 
 The release workflow (`.github/workflows/release.yml`) runs the checks, builds the two binaries, and attaches `lsplus-v0.1.0-windows-x64.zip` to a new GitHub release. The binaries have no code signature, so Windows SmartScreen can show a warning.
-
-These tests compare the MFT engine with the directory walk on the same tree, compare sizes and times, count the entries of the volume, and find a file that changes during the scan. They check that the matches printed during the scan are complete and not repeated (`matches_printed_during_the_scan_are_complete_and_not_repeated`). They also check that `--cache` follows the USN journal: create, rename, delete, and hard link removal, also with a parent path longer than MAX_PATH. The cache test uses a temporary `LOCALAPPDATA`, so it does not change your real cache. A test also checks that a live index follows the journal (`live_index_follows_the_journal`).
 
 ## Benchmarks
 
@@ -464,7 +480,15 @@ Results on the development machine (volume `D:`, 5.7 million entries, MFT of 6.2
 | `--cache`, warm, count of a pattern    | 1.2 s   |
 | Name match of 5.7 M entries (parallel) | 0.2 s   |
 
-On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets its speed. For a volume with 1 to 2 million entries, expect about one third of these times.
+On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets its speed.
+
+Results on the volume `C:` of the same machine (1.77 million entries), with the pattern `*.md` (13,708 matches):
+
+| Run                        | Time      |
+| -------------------------- | --------- |
+| First match (`--limit 1`)  | 30 ms     |
+| All matches                | 8.8-9.1 s |
+| `--count`                  | 9.5 s     |
 
 ## Known limits
 
