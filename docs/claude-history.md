@@ -23,10 +23,15 @@
 - [ ] Check `lsplus --gui C:\ *.log` by hand with the release binaries: the window opens with that scope and pattern, and the prompt returns immediately.
 - [ ] Let the user cancel a running index load (a new scope waits for it now).
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
-- [x] Add an application icon and a version resource to `lsplus-gui.exe`. Done on `feat/app-icon`: the two binaries get `assets/lsplus.ico` and the version data from `build.rs` (`winresource`), the window and the tray use `gui/assets/icon-32.rgba`, and the mark in the title bar and the launcher uses `gui/assets/icon-64.rgba`.
 - [ ] Check the tray icon at a display scale above 100 %. It has only 32 pixels, so Windows scales it.
-- [x] Make the first GitHub release. Done: `v0.1.0` at https://github.com/fbanyai/lsplus/releases/tag/v0.1.0, made by the release workflow. Note for a later CI failure: the runner has a newer clippy than the local one and a %TEMP% with a short (8.3) name.
-- [x] Add a download step for the release zip file to the "Installation" section of `README.md`. Done.
+- [ ] Check the logo by hand with the build in `D:\Tools\lsplus` (made 2026-12-28 15:35): the `.exe` icons in Explorer, the taskbar, the tray, the mark in the title bar and in the quick launcher. The GUI was not started after the change; only the pixel data and the icon extracted from each `.exe` were checked.
+- [ ] Download `lsplus-v0.1.0-windows-x64.zip` from https://github.com/fbanyai/lsplus/releases/tag/v0.1.0 and run the two programs. The zip file from the GitHub runner was not tested. Expect a SmartScreen warning (no code signature).
+- [ ] For the next release: set the new version in `Cargo.toml` and `gui/Cargo.toml`, bring `main` to `dev`, push, then push the tag `v<version>`. The release workflow fails when the tag and the versions are different.
+- [ ] Decide if the CI must pin the Rust toolchain. It installs `stable`, so a new clippy lint can fail a run that passes locally (it did on 2026-12-28: runner 1.101, local 1.100.1). Also move `actions/checkout@v4` to a newer major: GitHub warns that its Node.js 20 is deprecated.
+- [ ] Decide what to do with `docs/logo/logo-ideas.png` (the sheet with the 12 logo ideas, 1.2 MB, not committed): commit it or delete it.
+- [ ] Decide if the release binaries get a code signature (needs a paid certificate).
+- [ ] Check the "Why lsplus" section of `README.md` from time to time. Its statements about Windows Search, WizTree, UltraSearch and Everything were checked on the web on 2026-12-28 and can become false.
+- [ ] Prove that `winresource` `=0.1.34` builds with Rust 1.80 (the CLI crate `rust-version`). Only stable 1.100 and the runner 1.101 built it; the crate states no `rust-version`.
 - [ ] Decide if the GUI additions stay: the `lsplus-gui [PATH] [PATTERN]` start arguments, no search for an empty query, the 1,000,000-row and 100,000-sort limits. The user did not ask for them.
 - [ ] Check by hand in a real terminal: the `lsplus: N matches in T` stderr line and the live flush of `-l`. The refuter's shell had no console, so it checked these only by reading the code.
 - [ ] Run the walk with an unreadable subdirectory (non-elevated, for example `C:\Windows\System32\config` below the PATH). Expect one stderr line for each such directory, with the path and the Win32 code. Only code-traced so far.
@@ -40,6 +45,15 @@
 - GUI Move, not reproduced: a folder can move into its own subfolder in two cases that the volume serial check does not see. (1) Two shares that overlap on a server that gives each share its own serial number (Samba can do this): `\\nas\a\proj` into `\\nas\b\sub`, where `b` is `a\proj`. (2) A target that contains a volume mount point or a junction to the destination volume: move `D:\mnt` into `E:\x`, where `D:\mnt\vol2` is `E:`. No server and no spare volume were available for a test.
 
 ## Sessions
+
+### 2026-12-28 (4) - Licence, CI and release workflows, rationale, logo and icons, first release
+
+- User requests: an MIT licence (user choice), CI with automatic releases, a rationale in the README, a logo from a Higgsfield sheet of 12 ideas (the user chose number 4, the `ls+` monogram), limits for pull requests, the first release.
+- `1791834` licence. `928af0d` workflows: `ci.yml` (clippy and tests on a Windows runner) and `release.yml` (a `v*` tag makes a release with one zip file; it fails when the tag and the two crate versions differ). `79d1558` README "Why lsplus": two user statements were corrected (UltraSearch has a free edition for home use; Windows Search is fast in indexed locations) and Everything was added.
+- Logo: two Higgsfield generations (1.25 credits). `1e0480d` README header, `84b2168` icon and version data in the two binaries (`winresource`), `1202b35` window, tray and the app mark. Review: round 1 failed (the mark in the title bar and the launcher still had the magnifier), the recheck passed. See "Logo and icons" in `docs/design.md`.
+- CI needed four runs. Run 1: a clippy lint that only the newer runner clippy has (`a6c7fa0`). Runs 2 and 3: `bare_drive_shows_absolute_paths` compared with a short (8.3) form of %TEMP%; `std::env::current_dir` also gives the short form there, so the first fix (`2113d04`) was wrong and `bd999e1` compares with `canonicalize`. The errors were in the tests, not in lsplus.
+- Release `v0.1.0` is public (made by the workflow on its first run). `dev` and `main` are at `a7365c5` on GitHub. `a7365c5` adds the download step to README "Installation".
+- GitHub settings, set with `gh api` and read back: pull requests from collaborators only, approval for all fork workflows, a ruleset "Protect main and dev" (no force push, no deletion, no pull request requirement). The user asked for the same on `fbanyai/higgskeeper`: there `main` already had a ruleset that also requires a pull request, so the new ruleset "Protect dev" covers only `dev`. The user set the "About" description of `lsplus` by hand.
 
 ### 2026-12-28 (3) - Click rules, select all, file type icons, visual corrections
 
