@@ -48,6 +48,7 @@ The GUI is the workspace crate `gui/` (`lsplus-gui`). It uses eframe/egui 0.38.0
 - **Start arguments**: `lsplus-gui [PATH] [PATTERN]` sets the scope and the query for one run. `PATH` is made absolute, so an elevated restart keeps it. The arguments also permit a screen check without key input.
 - **`lsplus --gui`**: the CLI starts `lsplus-gui.exe` beside itself with `sys::start_program` (`ShellExecuteW`, verb `open`), not with `std::process::Command`. A `Command` child gets the inheritable handles of lsplus, also with null stdio, so the reader of `lsplus --gui x | more` waited until the GUI closed. A test in `tests/cli.rs` uses a copy of `ping.exe` as the stand-in GUI to prove that the reader does not wait.
 - **Rust versions**: the `gui` crate has `rust-version = "1.95"`. The CLI crate keeps 1.80. The `thiserror` pin is `=2.0.18`, because an eframe dependency needs it.
+- **Logo and icons**: the logo is raster artwork (`docs/logo/logo.png`), so the icons are files of raw RGBA pixels, read with `include_bytes!`, not drawn code: `gui/assets/icon-32.rgba` for the window and the tray, and `gui/assets/icon-64.rgba` for the mark in the title bar and the launcher (`widgets::wordmark`). This needs no image decoder crate. The `build.rs` of each crate puts `assets/lsplus.ico` and the version data in its binary with `winresource` (`default-features = false`, so no `toml` crate). The resource compiler (`rc.exe`) must be present at build time.
 
 ## Remaining risks
 

@@ -23,7 +23,8 @@
 - [ ] Check `lsplus --gui C:\ *.log` by hand with the release binaries: the window opens with that scope and pattern, and the prompt returns immediately.
 - [ ] Let the user cancel a running index load (a new scope waits for it now).
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
-- [ ] Add an application icon and a version resource to `lsplus-gui.exe`.
+- [x] Add an application icon and a version resource to `lsplus-gui.exe`. Done on `feat/app-icon`: the two binaries get `assets/lsplus.ico` and the version data from `build.rs` (`winresource`), the window and the tray use `gui/assets/icon-32.rgba`, and the mark in the title bar and the launcher uses `gui/assets/icon-64.rgba`.
+- [ ] Check the tray icon at a display scale above 100 %. It has only 32 pixels, so Windows scales it.
 - [ ] Push `dev` and check the first run of `.github/workflows/ci.yml` on https://github.com/fbanyai/lsplus. The workflows (CI, and a release on a `v*` tag) are committed but never ran. The Windows runner is elevated, so a test that does not force `EngineChoice::Walk` can fail there. Then push a `v0.1.0` tag to make the first release.
 - [ ] Decide if the GUI additions stay: the `lsplus-gui [PATH] [PATTERN]` start arguments, no search for an empty query, the 1,000,000-row and 100,000-sort limits. The user did not ask for them.
 - [ ] Check by hand in a real terminal: the `lsplus: N matches in T` stderr line and the live flush of `-l`. The refuter's shell had no console, so it checked these only by reading the code.
