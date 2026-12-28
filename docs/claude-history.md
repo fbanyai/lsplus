@@ -24,7 +24,7 @@
 - [ ] Let the user cancel a running index load (a new scope waits for it now).
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
 - [ ] Add an application icon and a version resource to `lsplus-gui.exe`.
-- [ ] Add a CI workflow to https://github.com/fbanyai/lsplus (clippy and `cargo test --workspace` on a Windows runner) and a licence file. The repository is public and has neither.
+- [ ] Add a CI workflow to https://github.com/fbanyai/lsplus (clippy and `cargo test --workspace` on a Windows runner). The repository is public and has no CI. The MIT licence file is there (`LICENSE`).
 - [ ] Decide if the GUI additions stay: the `lsplus-gui [PATH] [PATTERN]` start arguments, no search for an empty query, the 1,000,000-row and 100,000-sort limits. The user did not ask for them.
 - [ ] Check by hand in a real terminal: the `lsplus: N matches in T` stderr line and the live flush of `-l`. The refuter's shell had no console, so it checked these only by reading the code.
 - [ ] Run the walk with an unreadable subdirectory (non-elevated, for example `C:\Windows\System32\config` below the PATH). Expect one stderr line for each such directory, with the path and the Win32 code. Only code-traced so far.

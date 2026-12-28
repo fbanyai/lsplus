@@ -431,3 +431,7 @@ On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets it
 - **Cache location**: `%LOCALAPPDATA%` can be on the volume that lsplus scans. The CLI writes only the cache file, and only with `--cache`. The GUI writes the cache file and `gui.json` there.
 - **Single argument**: an existing directory name is read as `PATH`, not as `PATTERN`.
 - **Drive-relative paths**: a bare `C:` prints absolute paths, but a path such as `C:foo` prints paths as typed (`C:foo\...`).
+
+## License
+
+[MIT](LICENSE)
