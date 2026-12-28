@@ -5,7 +5,9 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportCommand};
-use lsplus::ntfs::sys::{fixed_drives, is_elevated, restart_elevated, shell_open, shell_reveal};
+use lsplus::filter::{entry_type, EntryType};
+use lsplus::ntfs::sys::{fixed_drives, is_elevated, restart_elevated, shell_move, shell_open, shell_recycle, shell_reveal};
+use lsplus::output::Item;
 
 use crate::args::StartArgs;
 use crate::config::{self, Config};
@@ -38,6 +40,10 @@ pub struct App {
     tray: Tray,
     quitting: bool,
     picker: Option<Receiver<Option<PathBuf>>>,
+    /// The running move or delete. `Ok(true)`: the disk changed.
+    file_op: Option<Receiver<Result<bool, String>>>,
+    /// The path of the row that the open context menu belongs to.
+    pub(crate) menu_path: Option<String>,
     pub(crate) focus_search: bool,
     pub(crate) chip_focus: Option<&'static str>,
 }
@@ -88,6 +94,8 @@ impl App {
             tray,
             quitting: false,
             picker: None,
+            file_op: None,
+            menu_path: None,
             focus_search: true,
             chip_focus: None,
         };
@@ -139,6 +147,7 @@ impl App {
             self.core.on_event(event, &self.query);
         }
         self.poll_picker();
+        self.poll_file_op();
         self.poll_tray(ctx);
         self.handle_close(ctx);
 
@@ -271,6 +280,112 @@ impl App {
         }
     }
 
+    /// Opens the folder that holds the row.
+    pub(crate) fn open_folder(&mut self, index: usize) {
+        let Some(item) = self.core.results.get(index) else {
+            self.error("The row is not loaded yet");
+            return;
+        };
+        if let Err(e) = shell_open(Path::new(item.dir())) {
+            self.error(e.to_string());
+        }
+    }
+
+    /// Makes the folder of the row the scope and searches again there.
+    pub(crate) fn search_in_folder(&mut self, index: usize) {
+        match self.core.results.get(index).map(|item| row_folder(item).to_string()) {
+            Some(folder) => self.set_scope(folder),
+            None => self.error("The row is not loaded yet"),
+        }
+    }
+
+    pub(crate) fn file_op_enabled(&self) -> bool {
+        self.file_op.is_none()
+    }
+
+    /// `true` when the row at `index` is still the entry that the context menu opened on.
+    pub(crate) fn menu_row_is(&self, index: usize) -> bool {
+        same_entry(self.core.results.get(index), self.menu_path.as_deref())
+    }
+
+    /// Asks for a destination folder, then moves the row there.
+    pub(crate) fn move_row(&mut self, index: usize) {
+        self.start_file_op(index, |path, _| {
+            let title = format!("Move {} to this folder", path.display());
+            let Some(dest) = rfd::FileDialog::new().set_title(title).pick_folder() else {
+                return Ok(false);
+            };
+            shell_move(&path, &dest).map_err(|e| e.to_string())
+        });
+    }
+
+    /// Asks for a confirmation, then sends the row to the Recycle Bin.
+    pub(crate) fn delete_row(&mut self, index: usize) {
+        self.start_file_op(index, |path, is_dir| {
+            let what = if is_dir { "folder and all its contents" } else { "file" };
+            let answer = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Delete")
+                .set_description(format!("Move this {what} to the Recycle Bin?\n\n{}", path.display()))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return Ok(false);
+            }
+            shell_recycle(&path).map_err(|e| e.to_string())
+        });
+    }
+
+    /// Runs `op` for the row on its own thread, because its dialogs and a long move block.
+    /// One operation runs at a time. `op` gets the path and `true` for a directory. It returns
+    /// `Ok(false)` when the user cancelled.
+    fn start_file_op(&mut self, index: usize, op: impl FnOnce(PathBuf, bool) -> Result<bool, String> + Send + 'static) {
+        if self.file_op.is_some() {
+            return;
+        }
+        let Some(item) = self.core.results.get(index) else {
+            self.error("The row is not loaded yet");
+            return;
+        };
+        let (path, is_dir) = match file_op_target(item) {
+            Ok(target) => target,
+            Err(reason) => {
+                self.error(reason);
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(op(path, is_dir));
+            ctx.request_repaint();
+        });
+        self.file_op = Some(rx);
+    }
+
+    /// After a move or a delete, the search runs again, so that the rows show the disk.
+    fn poll_file_op(&mut self) {
+        let Some(rx) = &self.file_op else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.file_op = None;
+                match result {
+                    Ok(true) => {
+                        // This request goes out before the search of `start_search`.
+                        self.engine.send(Request::DiskChanged);
+                        self.start_search();
+                    }
+                    Ok(false) => {}
+                    Err(e) => self.error(e),
+                }
+            }
+            Err(TryRecvError::Disconnected) => self.file_op = None,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
     pub(crate) fn copy_path(&mut self, index: usize) {
         match self.core.results.get(index) {
             Some(item) => self.ctx.copy_text(item.path.clone()),
@@ -323,6 +438,30 @@ impl App {
     }
 }
 
+/// The folder to search from a row: the row itself for a directory, else the folder that holds it.
+fn row_folder(item: &Item) -> &str {
+    if entry_type(item.attrs) == EntryType::Dir {
+        &item.path
+    } else {
+        item.dir()
+    }
+}
+
+/// `true` when `item` is the entry with the path `opened`.
+fn same_entry(item: Option<&Item>, opened: Option<&str>) -> bool {
+    matches!((item, opened), (Some(item), Some(path)) if item.path == path)
+}
+
+/// The path to move or delete, and `true` for a directory. The row shows U+FFFD for a part of
+/// a name that is not valid Unicode. The real name is different, so that path could name a
+/// different entry: it is refused.
+fn file_op_target(item: &Item) -> Result<(PathBuf, bool), &'static str> {
+    if item.path.contains(char::REPLACEMENT_CHARACTER) {
+        return Err("This name is not valid Unicode: move or delete it in Explorer");
+    }
+    Ok((PathBuf::from(&item.path), entry_type(item.attrs) == EntryType::Dir))
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump(ctx);
@@ -338,5 +477,47 @@ impl eframe::App for App {
             // `logic` sees the change in the next pass.
             ui.ctx().request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lsplus::index::attr;
+
+    use super::*;
+
+    #[test]
+    fn the_folder_of_a_row_is_the_directory_itself_or_the_parent_of_a_file() {
+        let dir = Item::new(r"C:\Users\Admin".into(), attr::DIRECTORY, None);
+        assert_eq!(row_folder(&dir), r"C:\Users\Admin");
+        let file = Item::new(r"C:\Users\Admin\notes.txt".into(), 0, None);
+        assert_eq!(row_folder(&file), r"C:\Users\Admin");
+        let root_file = Item::new(r"C:\pagefile.sys".into(), 0, None);
+        assert_eq!(row_folder(&root_file), r"C:\", "a drive root keeps its backslash");
+        // A link to a directory is not followed: the search starts in the folder that holds it.
+        let link = Item::new(r"C:\Users\All Users".into(), attr::DIRECTORY | attr::REPARSE_POINT, None);
+        assert_eq!(row_folder(&link), r"C:\Users");
+    }
+
+    #[test]
+    fn a_menu_action_needs_the_entry_that_the_menu_opened_on() {
+        let a = Item::new(r"C:\a.txt".into(), 0, None);
+        let b = Item::new(r"C:\b.txt".into(), 0, None);
+        assert!(same_entry(Some(&a), Some(r"C:\a.txt")));
+        assert!(!same_entry(Some(&b), Some(r"C:\a.txt")), "the rows moved");
+        assert!(!same_entry(None, Some(r"C:\a.txt")), "the row is not loaded");
+        assert!(!same_entry(Some(&a), None), "no menu was opened");
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_unicode_is_not_a_file_operation_target() {
+        let lossy = Item::new("C:\\data\\\u{FFFD}x.txt".into(), 0, None);
+        assert!(file_op_target(&lossy).unwrap_err().contains("not valid Unicode"));
+        let in_folder = Item::new("C:\\da\u{FFFD}ta\\x.txt".into(), 0, None);
+        assert!(file_op_target(&in_folder).is_err(), "also in a folder name");
+        let dir = Item::new(r"C:\data".into(), attr::DIRECTORY, None);
+        assert_eq!(file_op_target(&dir), Ok((PathBuf::from(r"C:\data"), true)));
+        let file = Item::new(r"C:\data\x.txt".into(), 0, None);
+        assert_eq!(file_op_target(&file), Ok((PathBuf::from(r"C:\data\x.txt"), false)));
     }
 }

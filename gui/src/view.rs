@@ -280,6 +280,7 @@ impl App {
         let selected = self.core.selected;
         let sort = self.core.sort;
         let filter = self.core.filter.clone();
+        let file_ops = self.file_op_enabled();
         let now = now_filetime();
         let mut builder = TableBuilder::new(ui)
             .id_salt("results")
@@ -297,6 +298,8 @@ impl App {
         let mut header_click = None;
         let mut clicked = None;
         let mut action: Option<(usize, RowAction)> = None;
+        let mut from_menu = false;
+        let mut menu_opened = None;
         let results = &self.core.results;
         builder
             .header(HEADER_HEIGHT, |mut header| {
@@ -322,9 +325,12 @@ impl App {
                                 let font = FontId::new(15.0, egui::FontFamily::Proportional);
                                 ui.add(egui::Label::new(highlight_job(item.name(), hit, &font, fg)).truncate());
                             });
-                            row.col(|ui| {
+                            let (_, path_cell) = row.col(|ui| {
                                 ui.add(egui::Label::new(secondary(item.dir(), fg)).truncate());
                             });
+                            if path_cell.on_hover_cursor(egui::CursorIcon::PointingHand).double_clicked() {
+                                action = Some((index, RowAction::OpenFolder));
+                            }
                             row.col(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(secondary(&size_text(item), fg));
@@ -344,21 +350,42 @@ impl App {
                     if response.clicked() {
                         clicked = Some(index);
                     }
-                    if response.double_clicked() {
+                    // A double-click on the path column opens the folder, not the entry.
+                    if response.double_clicked() && action.is_none() {
                         action = Some((index, RowAction::Open));
                     }
+                    if response.secondary_clicked() {
+                        // `None` for a row that is not loaded: the path of an older menu must not stay.
+                        menu_opened = Some(results.get(index).map(|item| item.path.clone()));
+                    }
                     response.context_menu(|ui| {
-                        for (label, choice) in
-                            [("Open", RowAction::Open), ("Reveal in Explorer", RowAction::Reveal), ("Copy path", RowAction::Copy)]
-                        {
-                            if ui.button(label).clicked() {
+                        for (label, choice, enabled) in [
+                            ("Open", RowAction::Open, true),
+                            ("Open folder", RowAction::OpenFolder, true),
+                            ("Reveal in Explorer", RowAction::Reveal, true),
+                            ("Copy path", RowAction::Copy, true),
+                            ("Search in this folder", RowAction::SearchHere, true),
+                            ("Move to...", RowAction::Move, file_ops),
+                            ("Delete", RowAction::Delete, file_ops),
+                        ] {
+                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                                 action = Some((index, choice));
+                                from_menu = true;
                                 ui.close();
                             }
                         }
                     });
                 });
             });
+
+        if let Some(path) = menu_opened {
+            self.menu_path = path;
+        }
+        // The rows can change while the menu is open. The menu then sits on a different entry.
+        if from_menu && action.is_some_and(|(index, _)| !self.menu_row_is(index)) {
+            self.error("The results changed: open the menu again");
+            action = None;
+        }
 
         self.request_rows(visible.into_iter());
         if let Some(key) = header_click {
@@ -372,6 +399,10 @@ impl App {
             Some((index, RowAction::Open)) => self.open_row(index, false),
             Some((index, RowAction::Reveal)) => self.open_row(index, true),
             Some((index, RowAction::Copy)) => self.copy_path(index),
+            Some((index, RowAction::OpenFolder)) => self.open_folder(index),
+            Some((index, RowAction::SearchHere)) => self.search_in_folder(index),
+            Some((index, RowAction::Move)) => self.move_row(index),
+            Some((index, RowAction::Delete)) => self.delete_row(index),
             None => {}
         }
     }
@@ -421,6 +452,10 @@ enum RowAction {
     Open,
     Reveal,
     Copy,
+    OpenFolder,
+    SearchHere,
+    Move,
+    Delete,
 }
 
 fn text_chip(ui: &mut Ui, label: &str, hint: &str, slot: &mut Option<String>, focus: bool) {

@@ -50,6 +50,8 @@ pub enum Request {
     SetScope { scope_id: u64, path: PathBuf },
     /// `gen` names the search. `cancel` is set by the UI when a newer search starts.
     Search { gen: u64, filter: Arc<Filter>, sort: Option<Sort>, cancel: Arc<AtomicBool> },
+    /// The GUI moved or deleted an entry: the next search must read the journal first (MFT mode).
+    DiskChanged,
     /// Sorts the current matches (MFT mode). `gen` is the search that the UI shows.
     Sort { gen: u64, sort: Sort },
     /// The rows at these positions of the match list, if `view` is still the current list.
@@ -157,7 +159,8 @@ struct Mft {
     meta: OpenByIdSource,
     scope: ScopeTracker,
     list: MatchList,
-    last_refresh: Instant,
+    /// `None`: the GUI changed the disk, so the next search applies the journal first.
+    last_refresh: Option<Instant>,
 }
 
 fn open_mft(root: &Path) -> anyhow::Result<Mft> {
@@ -167,7 +170,7 @@ fn open_mft(root: &Path) -> anyhow::Result<Mft> {
     let meta = OpenByIdSource::new(&vol.info().root)?;
     let mut scope = ScopeTracker::new(file_id_of_path(root)?);
     scope.resolve(live.index())?;
-    Ok(Mft { vol, live, meta, scope, list: MatchList::default(), last_refresh: Instant::now() })
+    Ok(Mft { vol, live, meta, scope, list: MatchList::default(), last_refresh: Some(Instant::now()) })
 }
 
 /// Moves a loaded index to another folder of the same volume. Returns `false` when the folder
@@ -307,6 +310,7 @@ fn run(requests: &Receiver<Request>, emit: &dyn Fn(Event)) {
             (Request::Rows { view, indices }, Some(Backend::Mft(m))) if m.list.accepts_rows(view) => {
                 emit(Event::Rows { view, rows: rows(m, &indices) });
             }
+            (Request::DiskChanged, Some(Backend::Mft(m))) => m.last_refresh = None,
             _ => {}
         }
     }
@@ -321,9 +325,9 @@ fn search_mft(
     emit: &dyn Fn(Event),
 ) -> anyhow::Result<Option<Event>> {
     let start = Instant::now();
-    if m.last_refresh.elapsed() > REFRESH_AFTER {
+    if m.last_refresh.is_none_or(|at| at.elapsed() > REFRESH_AFTER) {
         let refresh = m.live.refresh(&m.vol);
-        m.last_refresh = Instant::now();
+        m.last_refresh = Some(Instant::now());
         // After a failed refresh the entry numbers are not known to be valid either.
         apply_refresh(&refresh, &mut m.list, &mut m.scope);
         if let Some(reason) = refresh.context("cannot read the USN journal")?.rebuilt {

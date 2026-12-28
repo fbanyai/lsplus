@@ -21,7 +21,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{SHFileOperationW, ShellExecuteW, SHFILEOPSTRUCTW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::error::NtfsError;
@@ -32,6 +32,16 @@ use super::volume::strip_verbatim;
 const DRIVE_FIXED: u32 = 3;
 /// Longest path that the shell accepts without the `\\?\` prefix.
 const SHELL_PATH_LIMIT: usize = 260;
+/// `SHFileOperationW` functions.
+const FO_MOVE: u32 = 1;
+const FO_DELETE: u32 = 3;
+/// `SHFileOperationW` flags.
+const FOF_NOCONFIRMATION: u16 = 0x0010;
+const FOF_ALLOWUNDO: u16 = 0x0040;
+const FOF_NOERRORUI: u16 = 0x0400;
+const FOF_WANTNUKEWARNING: u16 = 0x4000;
+/// `SHFileOperationW` results that mean "the user cancelled": `DE_OPCANCELLED` and `ERROR_CANCELLED`.
+const FILE_OP_CANCELLED: [i32; 2] = [0x75, 1223];
 
 /// A calendar date and time without a time zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +184,83 @@ pub fn shell_reveal(path: &Path) -> Result<(), NtfsError> {
     cmd.spawn().map(drop).map_err(|e| io_error("explorer.exe", &path.to_string_lossy(), &e))
 }
 
+/// Sends a file or a directory to the Recycle Bin. `Ok(false)` means that the user cancelled.
+/// The caller asks for the confirmation. The shell still warns when the entry cannot go to the
+/// Recycle Bin and would be deleted permanently.
+pub fn shell_recycle(path: &Path) -> Result<bool, NtfsError> {
+    file_operation(FO_DELETE, path, None, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)
+}
+
+/// Moves a file or a directory into the directory `dest_dir`. `Ok(false)` means that the user
+/// cancelled. The shell asks before it replaces an entry with the same name.
+pub fn shell_move(path: &Path, dest_dir: &Path) -> Result<bool, NtfsError> {
+    file_operation(FO_MOVE, path, Some(dest_dir), FOF_ALLOWUNDO)
+}
+
+/// One absolute path as a `SHFileOperationW` list: the path, then two NULs. The shell reads a
+/// relative path against its own directory and does not read the `\\?\` prefix, so both are errors.
+fn file_op_list(op: &'static str, path: &Path) -> Result<Vec<u16>, NtfsError> {
+    let shown = shell_path(path);
+    let refuse =
+        |message: &str| NtfsError::Win32 { op, target: path.to_string_lossy().into_owned(), code: 0, message: message.to_string() };
+    if !shown.is_absolute() {
+        return Err(refuse("the path is not absolute"));
+    }
+    if shown.as_os_str().encode_wide().take(4).eq(r"\\?\".encode_utf16()) {
+        return Err(refuse("the path is too long for the Windows shell"));
+    }
+    // The shell drops a dot or a space at the end of a name, and then acts on a different entry.
+    if shown.iter().any(|part| part.to_string_lossy().ends_with(['.', ' '])) {
+        return Err(refuse("the Windows shell cannot handle a name that ends with a dot or a space"));
+    }
+    let mut list = wide(shown.as_os_str());
+    list.push(0);
+    Ok(list)
+}
+
+/// Calls `SHFileOperationW` for one entry. Errors come back as a result, not as a shell dialog.
+fn file_operation(func: u32, path: &Path, dest: Option<&Path>, flags: u16) -> Result<bool, NtfsError> {
+    let op_name = "SHFileOperationW";
+    let from = file_op_list(op_name, path)?;
+    let to = dest.map(|d| file_op_list(op_name, d)).transpose()?;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: func,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: to.as_ref().map_or(PCWSTR::null(), |t| PCWSTR(t.as_ptr())),
+        fFlags: flags | FOF_NOERRORUI,
+        ..Default::default()
+    };
+    // SAFETY: `op` is a live structure. `from` and `to` are live lists that end with two NULs
+    // for the whole call. A null window handle is allowed.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if FILE_OP_CANCELLED.contains(&code) || (code == 0 && op.fAnyOperationsAborted.as_bool()) {
+        return Ok(false);
+    }
+    if code == 0 {
+        return Ok(true);
+    }
+    Err(NtfsError::Win32 { op: op_name, target: path.to_string_lossy().into_owned(), code: code as u32, message: file_op_message(code) })
+}
+
+/// The text for a `SHFileOperationW` error. Codes 0x71 to 0x88 are `DE_*` values of the shell,
+/// not Win32 codes.
+fn file_op_message(code: i32) -> String {
+    match code {
+        0x71 => "the source and the destination are the same file".to_string(),
+        0x74 => "a drive root cannot be moved or deleted".to_string(),
+        0x76 => "the destination is inside the source".to_string(),
+        0x78 => "access is denied".to_string(),
+        0x79 | 0x7E | 0x81 | 0x82 => "the path is too long".to_string(),
+        0x7B => "the path is not valid".to_string(),
+        0x7C => "the path does not exist or is not valid".to_string(),
+        0x7D | 0x80 => "the destination has an entry with the same name".to_string(),
+        0x86 => "the destination is read-only".to_string(),
+        _ if (0x71..=0x88).contains(&code) => format!("the Windows shell refused the operation (code {code:#x})"),
+        0x402 => "the path does not exist".to_string(),
+        _ => std::io::Error::from_raw_os_error(code).to_string(),
+    }
+}
+
 /// Explorer needs the whole `/select,"<path>"` as one argument. `raw_arg` keeps the quotes as
 /// written, so spaces and commas in the path work. A path cannot contain a `"` on Windows.
 fn reveal_arg(path: &Path) -> String {
@@ -300,6 +387,76 @@ fn io_error(op: &'static str, target: &str, e: &std::io::Error) -> NtfsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lsplus-sys-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn move_puts_the_entry_in_the_destination_and_keeps_its_content() {
+        let dir = scratch("move");
+        let source = dir.join("a b, c.txt");
+        std::fs::write(&source, "content").unwrap();
+        std::fs::write(dir.join("other.txt"), "x").unwrap();
+        assert!(shell_move(&source, &dir.join("dest")).unwrap());
+        assert!(!source.exists(), "the source is gone");
+        assert_eq!(std::fs::read_to_string(dir.join(r"dest\a b, c.txt")).unwrap(), "content");
+        assert!(dir.join("other.txt").exists(), "only the named entry moves");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_operations_refuse_bad_paths_and_change_nothing() {
+        let dir = scratch("refuse");
+        let file = dir.join("keep.txt");
+        std::fs::write(&file, "x").unwrap();
+        let err = shell_move(Path::new("keep.txt"), &dir.join("dest")).unwrap_err();
+        assert!(err.to_string().contains("not absolute"), "{err}");
+        let err = shell_recycle(Path::new(r"..\keep.txt")).unwrap_err();
+        assert!(err.to_string().contains("not absolute"), "{err}");
+        let long = dir.join("d".repeat(200)).join("e".repeat(200));
+        let err = shell_recycle(Path::new(&format!(r"\\?\{}", long.display()))).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+        // `report.` and `report` both exist. The shell would act on `report` for the name `report.`.
+        let plain = dir.join("report");
+        std::fs::write(&plain, "plain").unwrap();
+        std::fs::write(format!(r"\\?\{}\report.", dir.display()), "dot").unwrap();
+        for bad in ["report.", "report ", r"sub.\file.txt", r"sub \file.txt"] {
+            let err = shell_recycle(&dir.join(bad)).unwrap_err();
+            assert!(err.to_string().contains("dot or a space"), "{bad}: {err}");
+            let err = shell_move(&dir.join(bad), &dir.join("dest")).unwrap_err();
+            assert!(err.to_string().contains("dot or a space"), "{bad}: {err}");
+        }
+        assert_eq!(std::fs::read_to_string(&plain).unwrap(), "plain", "the entry without the dot stays");
+        assert!(!dir.join(r"dest\report").exists());
+        assert!(shell_move(&dir.join("missing.txt"), &dir.join("dest")).is_err(), "a missing source is an error");
+        assert!(shell_recycle(&dir.join("missing.txt")).is_err(), "a missing entry is an error");
+        assert!(file.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Run by hand: it leaves one small file in the Recycle Bin of the user.
+    #[test]
+    #[ignore = "puts a file in the Recycle Bin"]
+    fn recycle_removes_only_the_named_entry() {
+        let dir = scratch("recycle");
+        let file = dir.join("gone.txt");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::write(dir.join("stay.txt"), "x").unwrap();
+        assert!(shell_recycle(&file).unwrap());
+        assert!(!file.exists());
+        assert!(dir.join("stay.txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_op_codes_have_clear_messages() {
+        assert_eq!(file_op_message(0x78), "access is denied");
+        assert!(file_op_message(0x7C).contains("does not exist"));
+        assert!(file_op_message(0x88).contains("0x88"));
+    }
 
     fn quoted(s: &str) -> String {
         String::from_utf16(&quote_arg(OsStr::new(s))).unwrap()
