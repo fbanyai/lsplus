@@ -4,10 +4,14 @@
 
 ## Open TODOs
 
-- [ ] Run the elevated MFT tests on the final code: `cargo test --test mft -- --ignored --test-threads=1`. The last run was before commits `18233e7`..`9c82b24` (glob detection, bare drive, timing line, grouped `-l`; `app.rs` `search_mft` changed) and before the GUI session, which added `live_index_follows_the_journal`. The GUI session shell was not elevated.
+- [ ] Run the elevated MFT tests on the final code: `cargo test --test mft -- --ignored --test-threads=1`. The last run was before commits `18233e7`..`9c82b24` (glob detection, bare drive, timing line, grouped `-l`; `app.rs` `search_mft` changed) and before the GUI session, which added `live_index_follows_the_journal`. The GUI session shell was not elevated. All MFT tests now also cover the live path, and `matches_printed_during_the_scan_are_complete_and_not_repeated` is new. Not run yet.
 - [ ] Find why a non-elevated run of the ignored MFT tests did not end (20+ minutes, stopped by hand). The tests must fail fast without elevation.
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
-- [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted.
+- [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted. Also a search during the index load (no cache file): rows that arrive, the change to the complete list, the selection kept, Move and Delete disabled.
+- [ ] Launcher: Enter during the index load, before the first row arrives, is lost and not deferred.
+- [ ] Low value: select all above the limit, together with a refused sort, shows only the sort message.
+- [ ] Measure a GUI search with a size or time filter and no name pattern during the index load. It reads the metadata of each candidate two times and can make the load much slower (not measured).
+- [ ] A full rescan inside `LiveIndex::refresh` (journal gap) does not show rows while it runs.
 - [ ] Check by hand: the quick launcher (Ctrl+Alt+Space, also in an elevated process), the tray menu, hide to the tray and show again, the wake-up of a hidden window, the launcher position and focus. Not seen on screen.
 - [ ] Compare the Fluent Mica screens with `docs/gui/fluent-mica.png`: a selected row, the summary bar, a message, the dialogs, the quick launcher and the MFT-mode results. Only one walk-mode results screen was seen. Seen in round 3 (walk mode, forced state): selected rows, the selection bar, the launcher, the file type icons. Not seen: hover fill, the resize line and a column drag, a display scale above 100 %, MFT mode, link, `.exe` and `.lnk` icons, the fallback tile.
 - [ ] Check the selection and the batch jobs by hand: click, Ctrl+click, Shift+click, the header box (select all, also in MFT mode with many matches, then a new search at once), the summary bar, a batch Move and a batch Delete, a batch with restricted entries (the skip count), a restricted single row (Move and Delete disabled with a hover text).
@@ -41,6 +45,14 @@
 - GUI Move, not reproduced: a folder can move into its own subfolder in two cases that the volume serial check does not see. (1) Two shares that overlap on a server that gives each share its own serial number (Samba can do this): `\\nas\a\proj` into `\\nas\b\sub`, where `b` is `a\proj`. (2) A target that contains a volume mount point or a junction to the destination volume: move `D:\mnt` into `E:\x`, where `D:\mnt\vol2` is `E:`. No server and no spare volume were available for a test.
 
 ## Sessions
+
+### 2026-12-28 (5) - Live results in the CLI and the GUI
+
+- User request: "show the results in lsplus as they are found". The user chose all four cases: CLI elevated (MFT), GUI elevated (MFT), CLI to a pipe or a file, GUI directory walk. The reason: these cases showed nothing until a step ended.
+- `a74bf87` "feat: show matches while the volume scan runs" and `b4586b3` "feat(gui): show matches while the index loads". See "Live results" in `docs/design.md`.
+- The orchestrator wrote the first version directly, although the change was large. The user asked about the agent rules and then had three rules added to the global `CLAUDE.md`.
+- Review: round 1 failed with four major findings and one minor finding (select all above the limit stayed on; rows of an old query stayed selected; the launcher opened a different entry than the highlighted one; `-l` without `-r` printed parts with no header; the launcher cursor was not reset). `senior-engineer` fixed them, and the recheck passed.
+- Checks: 245,139 random cases gave the same set as the search on the complete index; 327 tests pass. The elevated tests did not run, and the GUI was not seen on screen.
 
 ### 2026-12-28 (4) - Licence, CI and release workflows, rationale, logo and icons, first release
 

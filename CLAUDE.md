@@ -27,6 +27,7 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 - `src/index.rs`: struct-of-arrays index, `PathResolver`, `ScopeFilter`, journal `apply`.
 - `src/filter.rs`, `src/output.rs` (formats, `Sink`, grouped `-l`), `src/walk.rs`, `src/cache.rs`, `src/cli.rs`.
 - `src/search.rs`: search shared by the CLI and the GUI (`name_candidates`, `matches`).
+- `src/live.rs`: `LiveSearch`, the search over the index while the volume scan still fills it (CLI and GUI).
 - `gui/src/`: the egui app. One worker thread (`engine`), window-free logic in `session`. See `docs/design.md`.
 - Logo: `docs/logo/logo.png` is the source. `assets/lsplus.ico` (the two `build.rs` files embed it; needs `rc.exe` of the Windows SDK), `gui/assets/icon-32.rgba` (window and tray) and `gui/assets/icon-64.rgba` (the mark in the title bar and the launcher) are made from it with ImageMagick; make them again when the logo changes.
 - `src/lib.rs` exposes modules so tests and the bench can drive `app::run` with `EngineChoice`.
@@ -44,6 +45,7 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 - The GUI selection is keyed by path, never by row index: the rows move when the results change.
 - A hand-over message from a later GUI start is untrusted (`gui/src/instance.rs`): it may set only the scope of this run and the query text. `gui` has `#![forbid(unsafe_code)]`: put its Win32 calls in `src/ntfs/sys.rs`.
 - A `LiveIndex` entry number is valid only until the next `refresh`.
+- A partial index must never reach the cache file: the observer of `LiveIndex::open_live` cannot stop the scan.
 - Integration tests for the walk must force `EngineChoice::Walk`: the dev shell can be elevated (check with `lsplus::ntfs::sys::is_elevated` or `fsutil dirty query C:`), and then `Auto` takes the MFT path. Tests that change the CWD hold `CWD_LOCK`.
 - In auto-glob mode (pattern has `*`/`?`, no `-g`), `[ ] { }` are escaped (`filter::auto_glob`).
 
