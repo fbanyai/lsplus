@@ -27,7 +27,7 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 - `src/index.rs`: struct-of-arrays index, `PathResolver`, `ScopeFilter`, journal `apply`.
 - `src/filter.rs`, `src/output.rs` (formats, `Sink`, grouped `-l`), `src/walk.rs`, `src/cache.rs`, `src/cli.rs`.
 - `src/search.rs`: search shared by the CLI and the GUI (`name_candidates`, `matches`).
-- `src/live.rs`: `LiveSearch`, the search over the index while the volume scan still fills it (CLI and GUI).
+- `src/live.rs`: `LiveSearch`, the search over the index while the volume scan still fills it (CLI and GUI). `Folders` looks up parent folders that the scan has not reached; a lookup can only add a match, never exclude an entry.
 - `gui/src/`: the egui app. One worker thread (`engine`), window-free logic in `session`. See `docs/design.md`.
 - Logo: `docs/logo/logo.png` is the source. `assets/lsplus.ico` (the two `build.rs` files embed it; needs `rc.exe` of the Windows SDK), `gui/assets/icon-32.rgba` (window and tray) and `gui/assets/icon-64.rgba` (the mark in the title bar and the launcher) are made from it with ImageMagick; make them again when the logo changes.
 - `src/lib.rs` exposes modules so tests and the bench can drive `app::run` with `EngineChoice`.
