@@ -4,6 +4,8 @@
 
 ## Open TODOs
 
+- [ ] Run the new elevated test: `cargo test --test mft -- --ignored --test-threads=1 --nocapture folder_lookups`. Then measure `lsplus -r C:\ "*.md" --limit 1 --stats` again (9.2 s and 1,564,672 entries before the folder lookups).
+- [ ] GUI: the first query late in a slow index load can stop the worker for some seconds (saved-up lookup time, no cancel check without a match). From the code, not seen.
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
 - [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted. Also a search during the index load (no cache file): rows that arrive, the change to the complete list, the selection kept, Move and Delete disabled.
 - [ ] Launcher: Enter during the index load, before the first row arrives, is lost and not deferred.
@@ -43,6 +45,14 @@
 - GUI Move, not reproduced: a folder can move into its own subfolder in two cases that the volume serial check does not see. (1) Two shares that overlap on a server that gives each share its own serial number (Samba can do this): `\\nas\a\proj` into `\\nas\b\sub`, where `b` is `a\proj`. (2) A target that contains a volume mount point or a junction to the destination volume: move `D:\mnt` into `E:\x`, where `D:\mnt\vol2` is `E:`. No server and no spare volume were available for a test.
 
 ## Sessions
+
+### 2026-12-28 (6) - Folder lookups during the scan
+
+- The user ran the elevated tests (all 7 passed) and saw that `*.md` on `C:\` took 7 s to show the first match, `*.log` not. Cause: the `.md` files are read early, but `C:\Users\Admin` and `C:\Program Files` have MFT records near the end, and a match waited for all its folders.
+- `senior-engineer` added the folder lookups. See "Live results" in `docs/design.md`.
+- Review: round 1 failed with one finding (after a higher folder changed, later matches still got its old path until the nearest folder was read). It was fixed, and the recheck passed: 60,000 random trees with changes, 40,000 without. 24,292 real folders on `C:` agreed with the directory listing.
+- The MFT tests now fail at once without elevation (`eedeb59`). Before, a test with a second thread did not end.
+- Checks: lint clean, 347 tests pass. The new elevated test and a real scan did not run.
 
 ### 2026-12-28 (5) - Live results in the CLI and the GUI
 

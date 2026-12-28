@@ -277,7 +277,7 @@ Use `--require-mft` to make each of these cases an error (exit code 2).
 
 The MFT enumeration does not give the size or the timestamps. lsplus gets them only when the output (`-l`, `--json`, `--csv`), the sort (`--sort size|mtime`) or a filter (`--size`, `--newer`, `--older`) needs them. It gets them only for the entries that pass the name and type filters, in parallel, with `OpenFileById`.
 
-The MFT engine prints each match during the scan, when its full path is known. An entry can come before its folders in MFT order, so it waits for them. Orphans print at the end. `--sort`, `--reverse`, `--count`, and `-l` without `-r` wait for the end of the scan. With a good `--cache` file, there is no scan. When the search ran during the scan, `--stats` shows the phases "index and search" and, if lsplus read sizes or times, "metadata during the scan".
+The MFT engine prints each match during the scan, when its full path is known. An entry can come before its folders in MFT order. lsplus then asks Windows for each missing folder, one time, so that the match prints at once. These lookups have a time limit (100 ms plus 5% of the scan time); after it, an entry waits for its folders. If a folder is renamed or moved during the scan, a match that is already printed keeps the old path. Orphans print at the end. `--sort`, `--reverse`, `--count`, and `-l` without `-r` wait for the end of the scan. With a good `--cache` file, there is no scan. When the search ran during the scan, `--stats` shows the phases "index and search" and, if lsplus read sizes or times, "metadata during the scan". The line "folder lookups during the scan" gives the number of lookups and their time.
 
 ### Cache
 
