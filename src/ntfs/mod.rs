@@ -3,7 +3,7 @@
 //! - `volume`: find and open the volume of a path.
 //! - `usn`: enumerate the MFT and read the USN journal (`FSCTL_*` calls).
 //! - `records`: parse `USN_RECORD_V2` / `USN_RECORD_V3` buffers (safe code).
-//! - `meta`: size and timestamps by file ID (`OpenFileById`).
+//! - `meta`: size, timestamps and folder records by file ID (`OpenFileById`).
 //! - `find`: directory listing for the fallback walker (`FindFirstFileExW`).
 //! - `sys`: console, memory and time helpers.
 #![warn(clippy::undocumented_unsafe_blocks)]

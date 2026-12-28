@@ -10,9 +10,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::Ioctl::FSCTL_READ_FILE_USN_DATA;
+use windows::Win32::System::IO::DeviceIoControl;
 
 use super::error::NtfsError;
 use super::handle::OwnedHandle;
+use super::records::parse_record;
 use super::to_wide_nul;
 
 /// Size and last-write time of one entry. `mtime` is a FILETIME (100 ns ticks since 1601, UTC).
@@ -30,6 +33,27 @@ pub trait MetadataSource: Sync {
     /// Returns `None` when the entry cannot be read (deleted, access denied).
     fn fetch(&self, file_id: u64) -> Option<FileMeta>;
 }
+
+/// The MFT record of one folder, as the volume scan gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    /// File reference number, with the sequence number.
+    pub frn: u64,
+    pub parent: u64,
+    pub attrs: u32,
+    pub name: String,
+}
+
+/// A source of single folder records by file reference number.
+pub trait FolderSource {
+    /// Returns `None` when the record cannot be read (deleted, access denied). The caller checks
+    /// the sequence number and the directory attribute.
+    fn folder(&self, frn: u64) -> Option<Folder>;
+}
+
+/// Output of `FSCTL_READ_FILE_USN_DATA`: one record header and a name of at most 255 units.
+#[repr(C, align(8))]
+struct RecordBuffer([u8; 1024]);
 
 pub(crate) fn filetime_to_i64(ft: FILETIME) -> i64 {
     (i64::from(ft.dwHighDateTime) << 32) | i64::from(ft.dwLowDateTime)
@@ -143,6 +167,38 @@ impl MetadataSource for OpenByIdSource {
     }
 }
 
+impl FolderSource for OpenByIdSource {
+    /// `FSCTL_READ_FILE_USN_DATA` gives the same record as the volume scan. So the attributes
+    /// follow the same rules, and parent, name and attributes come from one point in time.
+    fn folder(&self, frn: u64) -> Option<Folder> {
+        let handle = self.open(frn)?;
+        let mut buf = RecordBuffer([0; 1024]);
+        let mut returned = 0u32;
+        // SAFETY: `handle` is open; the output pointer refers to a live, writable, 8-byte aligned
+        // buffer of the size passed. The call is synchronous (no OVERLAPPED) and only reads.
+        unsafe {
+            DeviceIoControl(
+                handle.raw(),
+                FSCTL_READ_FILE_USN_DATA,
+                None,
+                0,
+                Some(buf.0.as_mut_ptr().cast::<c_void>()),
+                buf.0.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        }
+        .ok()?;
+        let rec = parse_record(buf.0.get(..returned as usize)?, 0).ok()?.0?;
+        Some(Folder {
+            frn: u64::try_from(rec.file_id).ok()?,
+            parent: u64::try_from(rec.parent_id).ok()?,
+            attrs: rec.attributes,
+            name: rec.name_lossy(),
+        })
+    }
+}
+
 /// Opens `path` with `FILE_READ_ATTRIBUTES` and reads its handle information. A link is followed.
 fn info_of_path(path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION, NtfsError> {
     let target = path.display().to_string();
@@ -167,7 +223,12 @@ pub fn volume_serial_of_path(path: &Path) -> Result<u32, NtfsError> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
     use super::*;
+    use crate::filter::is_hidden;
+    use crate::index::attr;
 
     #[test]
     fn the_volume_serial_is_the_same_for_two_folders_of_one_volume() {
@@ -179,5 +240,46 @@ mod tests {
         assert_eq!(volume_serial_of_path(&dir.join("f.txt")).unwrap(), serial, "a file has the serial of its volume");
         assert!(volume_serial_of_path(&dir.join("missing")).is_err(), "a missing path is an error, not a serial");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// This needs no elevation: it opens only folders that the test made.
+    #[test]
+    fn a_folder_record_has_the_parent_the_name_and_the_attributes() {
+        let dir = std::env::temp_dir().join(format!("lsplus-meta-folder-{}", std::process::id()));
+        let sub = dir.join("Sub folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join("f.txt"), "x").unwrap();
+        let root = super::super::volume::locate(&dir).unwrap().root;
+        let src = OpenByIdSource::new(&root).unwrap();
+        let (dir_id, sub_id) = (file_id_of_path(&dir).unwrap(), file_id_of_path(&sub).unwrap());
+
+        let got = src.folder(sub_id).unwrap();
+        assert_eq!((got.frn, got.parent, got.name.as_str()), (sub_id, dir_id, "Sub folder"));
+        assert!(got.attrs & attr::DIRECTORY != 0 && !is_hidden(got.attrs));
+        let file = src.folder(file_id_of_path(&dir.join("f.txt")).unwrap()).unwrap();
+        assert_eq!(file.attrs & attr::DIRECTORY, 0, "the attributes tell a file from a folder");
+
+        assert!(std::process::Command::new("attrib").arg("+h").arg(&sub).status().unwrap().success());
+        assert!(is_hidden(src.folder(sub_id).unwrap().attrs));
+
+        // A junction gives its own record, not the record of its target.
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&sub).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(&link)
+            .unwrap();
+        let info = read_info(HANDLE(opened.as_raw_handle())).unwrap();
+        drop(opened);
+        let got = src.folder((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)).unwrap();
+        assert_eq!((got.parent, got.name.as_str(), got.attrs), (dir_id, "link", info.dwFileAttributes));
+        assert!(got.attrs & attr::DIRECTORY != 0 && got.attrs & attr::REPARSE_POINT != 0);
+
+        let next = sub_id.wrapping_add(1 << 48);
+        assert_eq!(src.folder(next), None, "another sequence number of the same record");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(src.folder(sub_id), None, "a deleted folder");
     }
 }

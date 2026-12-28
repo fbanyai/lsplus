@@ -18,11 +18,11 @@ use anyhow::Context;
 use eframe::egui;
 use lsplus::cache::{LiveIndex, Refresh};
 use lsplus::filter::Filter;
-use lsplus::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSource};
+use lsplus::ntfs::meta::{file_id_of_path, FileMeta, FolderSource, MetadataSource, OpenByIdSource};
 use lsplus::ntfs::sys::is_elevated;
 use lsplus::ntfs::volume::{self, strip_verbatim, Volume, VolumeInfo};
 use lsplus::index::{Index, PathResolver};
-use lsplus::live::LiveSearch;
+use lsplus::live::{Folders, LiveSearch};
 use lsplus::output::{join_display, Item, ItemSink};
 use lsplus::walk;
 use rayon::prelude::*;
@@ -187,13 +187,15 @@ struct LiveRows<'a> {
     scope_frn: u64,
     base: String,
     meta: &'a dyn MetadataSource,
+    /// All searches of one load use the same answers.
+    folders: Folders<'a>,
     emit: &'a dyn Fn(Event),
     run: Option<LiveRun<'a>>,
 }
 
 impl<'a> LiveRows<'a> {
-    fn new(scope_frn: u64, base: String, meta: &'a dyn MetadataSource, emit: &'a dyn Fn(Event)) -> Self {
-        Self { scope_frn, base, meta, emit, run: None }
+    fn new<S: MetadataSource + FolderSource>(scope_frn: u64, base: String, source: &'a S, emit: &'a dyn Fn(Event)) -> Self {
+        Self { scope_frn, base, meta: source, folders: Folders::new(Some(source)), emit, run: None }
     }
 
     /// Handles the entries that are new in `index`. The requests stay in `queue`, so that the
@@ -214,16 +216,16 @@ impl<'a> LiveRows<'a> {
             });
         }
         if let Some(run) = &mut self.run {
-            run.step(index, &self.base, self.meta);
+            run.step(index, &self.base, self.meta, &mut self.folders);
         }
     }
 }
 
 impl LiveRun<'_> {
-    fn step(&mut self, index: &Index, base: &str, meta: &dyn MetadataSource) {
+    fn step(&mut self, index: &Index, base: &str, meta: &dyn MetadataSource, folders: &mut Folders<'_>) {
         let Self { filter, search, sink, .. } = self;
         let mut batch = Vec::new();
-        search.advance(index, filter, &mut |i, rel| {
+        search.advance(index, filter, folders, &mut |i, rel| {
             batch.push((Item::new(join_display(base, rel), index.attrs(i), None), index.frn(i)));
             if batch.len() >= mft::META_BATCH {
                 send_live(&mut batch, filter, meta, sink);
@@ -548,6 +550,7 @@ mod tests {
     use super::*;
     use lsplus::filter::{compile_pattern, Filter};
     use lsplus::index::{attr, Scope};
+    use lsplus::ntfs::meta::Folder;
 
     const ROOT: u64 = (5 << 48) | 5;
 
@@ -577,6 +580,29 @@ mod tests {
     impl MetadataSource for NoMeta {
         fn fetch(&self, _: u64) -> Option<FileMeta> {
             None
+        }
+    }
+
+    impl FolderSource for NoMeta {
+        fn folder(&self, _: u64) -> Option<Folder> {
+            None
+        }
+    }
+
+    /// Record 30 is the folder `C:\docs`. It counts the questions.
+    #[derive(Default)]
+    struct Docs(std::sync::atomic::AtomicUsize);
+
+    impl MetadataSource for Docs {
+        fn fetch(&self, _: u64) -> Option<FileMeta> {
+            None
+        }
+    }
+
+    impl FolderSource for Docs {
+        fn folder(&self, id: u64) -> Option<Folder> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            (id == frn(30)).then(|| Folder { frn: id, parent: ROOT, attrs: attr::DIRECTORY, name: "docs".to_string() })
         }
     }
 
@@ -773,6 +799,23 @@ mod tests {
         queue.push_back(search_request(2, "", false));
         rows.observe(&index, &queue);
         assert_eq!(live_items(&events), [(2, all[0].1.clone(), all[0].2)]);
+    }
+
+    #[test]
+    fn a_row_below_a_folder_that_is_not_read_yet_shows_and_all_searches_ask_once() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let emit = |event| events.borrow_mut().push(event);
+        let source = Docs::default();
+        let mut rows = LiveRows::new(ROOT, r"C:\".to_string(), &source, &emit);
+        let mut index = Index::new(r"C:\");
+        index.push(frn(31), frn(30), attr::ARCHIVE, "a.txt").unwrap();
+        let mut queue = VecDeque::from([search_request(1, "txt", false)]);
+        rows.observe(&index, &queue);
+        queue.push_back(search_request(2, "a", false));
+        rows.observe(&index, &queue);
+        let row = vec![r"C:\docs\a.txt".to_string()];
+        assert_eq!(live_items(&events), [(1, row.clone(), 1), (2, row, 1)]);
+        assert_eq!(source.0.load(Ordering::Relaxed), 1);
     }
 
     #[test]

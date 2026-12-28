@@ -11,9 +11,9 @@ use crate::cache::{self, CacheOutcome};
 use crate::cli::{split_dir_pattern, Cli, ColorChoice};
 use crate::filter::{compile_pattern, now_filetime, parse_exts, parse_time, Filter};
 use crate::index::{Index, PathResolver, Scope, ScopeFilter};
-use crate::live::LiveSearch;
+use crate::live::{Folders, LiveSearch};
 use crate::ntfs::error::ERROR_ACCESS_DENIED;
-use crate::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSource};
+use crate::ntfs::meta::{file_id_of_path, FileMeta, FolderSource, MetadataSource, OpenByIdSource};
 use crate::ntfs::sys;
 use crate::ntfs::volume::{self, strip_verbatim, Volume};
 use crate::ntfs::NtfsError;
@@ -290,6 +290,7 @@ struct Rest {
 struct LiveFeed<'a, W: Write> {
     opts: &'a Options,
     search: LiveSearch,
+    folders: Folders<'a>,
     meta: Option<&'a dyn MetadataSource>,
     sink: &'a mut Sink<W>,
     pending: Vec<(Item, u64)>,
@@ -312,9 +313,9 @@ impl<W: Write> LiveFeed<'_, W> {
     }
 
     fn step(&mut self, index: &Index) -> io::Result<()> {
-        let Self { opts, search, meta, sink, pending, held, meta_time, .. } = self;
+        let Self { opts, search, folders, meta, sink, pending, held, meta_time, .. } = self;
         let mut result = Ok(());
-        search.advance(index, &opts.filter, &mut |i, rel| {
+        search.advance(index, &opts.filter, folders, &mut |i, rel| {
             let entry = (Item::new(join_display(&opts.display_base, rel), index.attrs(i), None), index.frn(i));
             if sink.grouped() {
                 held.push(entry);
@@ -347,9 +348,12 @@ fn prepare_mft<W: Write>(abs: &Path, opts: &Options, sink: &mut Sink<W>, stats: 
     let vol = Volume::open(info)?;
     let frn = file_id_of_path(abs)?;
     let meta = if opts.needs_meta() { Some(OpenByIdSource::new(&vol.info().root)?) } else { None };
+    // Lookups only show matches earlier, so the search also works without this source.
+    let folders = if opts.streams() { OpenByIdSource::new(&vol.info().root).ok() } else { None };
     let mut live = LiveFeed {
         opts,
         search: LiveSearch::new(frn, strip_verbatim(&abs.to_string_lossy())),
+        folders: Folders::new(folders.as_ref().map(|f| f as &dyn FolderSource)),
         meta: meta.as_ref().map(|m| m as &dyn MetadataSource),
         sink,
         pending: Vec::new(),
@@ -388,6 +392,10 @@ fn prepare_mft<W: Write>(abs: &Path, opts: &Options, sink: &mut Sink<W>, stats: 
     });
     if live.ran && meta.is_some() {
         stats.phases.push(("metadata during the scan", live.meta_time));
+    }
+    let (asked, spent) = live.folders.cost();
+    if asked > 0 {
+        stats.notes.push(format!("folder lookups during the scan: {asked} in {spent:.1?}"));
     }
     let scope = match index.scope_for(frn) {
         Some(scope) => scope,
@@ -546,6 +554,7 @@ fn flush_pending<W: Write>(pending: &mut Vec<(Item, u64)>, src: &dyn MetadataSou
 mod tests {
     use super::*;
     use crate::index::attr;
+    use crate::ntfs::meta::Folder;
     use clap::Parser;
 
     const ROOT: u64 = (5 << 48) | 5;
@@ -575,6 +584,7 @@ mod tests {
         LiveFeed {
             opts,
             search: LiveSearch::new(ROOT, r"C:\"),
+            folders: Folders::new(None),
             meta,
             sink,
             pending: Vec::new(),
@@ -625,6 +635,26 @@ mod tests {
         sink.finish().unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("a.txt") && text.contains("b.txt") && !text.contains("c.txt"), "{text}");
+    }
+
+    #[test]
+    fn a_match_below_a_folder_that_is_not_read_yet_prints_at_the_first_look() {
+        struct Users;
+        impl FolderSource for Users {
+            fn folder(&self, frn: u64) -> Option<Folder> {
+                Some(Folder { frn, parent: ROOT, attrs: attr::DIRECTORY, name: "Users".to_string() })
+            }
+        }
+        let opts = options(&["--limit", "1"]);
+        let mut out = Vec::new();
+        let mut sink = sink(&opts, &mut out);
+        let mut live = LiveFeed { folders: Folders::new(Some(&Users)), ..feed_of(&opts, &mut sink, None) };
+        let mut index = Index::new(r"C:\");
+        add(&mut index, 30, frn(900), attr::ARCHIVE, "a.txt");
+        assert!(!live.observe(&index), "the limit is reached before the scan reads the folder");
+        assert_eq!(index.len(), 1, "a looked-up folder does not go into the index");
+        sink.finish().unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().trim_end(), r"C:\Users\a.txt");
     }
 
     #[test]
