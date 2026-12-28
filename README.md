@@ -2,6 +2,11 @@
 
 A fast `ls` and `find` for Windows. With administrator rights, it reads the NTFS metadata directly, so it searches a whole volume without walking the directories.
 
+<p align="center">
+  <img src="docs/images/main-window.png" alt="The lsplus window with the results of a search for report: file type icons, the match in blue, the path, the size and the date of each entry" width="800">
+</p>
+<p align="center"><em>Type a part of a name and get each match on the drive, with its folder, size and date. The same search runs from the command line.</em></p>
+
 - **Fast**: a recursive search reads the MFT of the volume in one pass. With `--cache`, a repeated search over 5.7 million entries takes about 1 second.
 - **Familiar**: `lsplus` lists a directory like `ls`. `lsplus -r C:\ report` searches like `find` or `locate`. `-l` prints like `ls -l` and `ls -lR`.
 - **Flexible matching**: substring with smart case, glob (`*.rs`), regex, full-path matching, and filters for type, extension, size and time.
@@ -13,6 +18,8 @@ A fast `ls` and `find` for Windows. With administrator rights, it reads the NTFS
 ## Quick start
 
 ```powershell
+git clone https://github.com/fbanyai/lsplus
+cd lsplus
 cargo install --path .
 lsplus -r C: "ls*.exe"
 ```
@@ -281,7 +288,15 @@ Only one GUI runs for each user. A later start shows the window of the first one
 - The context menu has Open, Open folder, Reveal in Explorer, Copy path, Search in this folder, Move to... and Delete.
 - "Search in this folder" makes the folder of the row the scope and searches again. A directory row gives the directory itself.
 
+Go from a result to its folder with one right-click: open the folder, show the entry in Explorer, copy its path, or search again inside that folder.
+
+![The context menu on a result row: Open, Open folder, Reveal in Explorer, Copy path, Search in this folder, Move to and Delete](docs/images/row-menu.png)
+
 ### Selection, Move and Delete
+
+Clean up many files in one step: select the rows, read the count and the total size, then move them or send them to the Recycle Bin.
+
+![Eleven selected rows and the selection bar with the count, the total size and the buttons Move to, Delete and Clear](docs/images/selection.png)
 
 - A click on any part of a row selects only that row. Ctrl+click adds a row to the selection or removes it. Shift+click selects the rows from the last clicked row to this one, and Ctrl+Shift+click keeps the other selected rows. A new search or a new scope clears the selection.
 - The box in the Name header selects all rows, or clears the selection when all rows are selected. It works for 100,000 matches or fewer.
@@ -307,6 +322,10 @@ Move and Delete never touch a restricted entry. A batch skips these entries and 
 - To permit an entry, remove its path from the list in `gui.json`. An empty list (`[]`) means no restriction of that type.
 
 ### Quick launcher
+
+Find and open a file from any app, without a switch to the main window: press the hotkey, type, press Enter.
+
+<img src="docs/images/quick-launcher.png" alt="The quick launcher with the query report and eight results, each with its icon, name and folder" width="480">
 
 Press Ctrl+Alt+Space to open a small search box with the first 8 results. Enter opens a result, Ctrl+Enter shows it in Explorer, and Escape hides the box. When you close the main window, it hides to the tray. The tray menu has Open and Quit.
 

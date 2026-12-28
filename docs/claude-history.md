@@ -11,6 +11,8 @@
 - [ ] Check by hand: the quick launcher (Ctrl+Alt+Space, also in an elevated process), the tray menu, hide to the tray and show again, the wake-up of a hidden window, the launcher position and focus. Not seen on screen.
 - [ ] Compare the Fluent Mica screens with `docs/gui/fluent-mica.png`: a selected row, the summary bar, a message, the dialogs, the quick launcher and the MFT-mode results. Only one walk-mode results screen was seen. Seen in round 3 (walk mode, forced state): selected rows, the selection bar, the launcher, the file type icons. Not seen: hover fill, the resize line and a column drag, a display scale above 100 %, MFT mode, link, `.exe` and `.lnk` icons, the fallback tile.
 - [ ] Check the selection and the batch jobs by hand: click, Ctrl+click, Shift+click, the header box (select all, also in MFT mode with many matches, then a new search at once), the summary bar, a batch Move and a batch Delete, a batch with restricted entries (the skip count), a restricted single row (Move and Delete disabled with a hover text).
+- [ ] Check the file type icons by hand: a display scale above 100 %, link and folder-link rows, a folder with more than 256 different extensions (later types get the plain file icon), and the painted fallback tile (30x22, it does not line up with the 16x16 icons).
+- [ ] Decide if `.exe` and `.ico` rows must show their own picture. `sys::type_icon` gives only the generic icon of the type, because it must not read the entry.
 - [ ] Check the single instance by hand: a second start shows the first window (also from the tray) with the new PATH and PATTERN; "Restart as administrator" leaves one window.
 - [ ] Run a Move to a network folder and from a mapped drive against a real share. Only a junction was used in the tests.
 - [ ] Single instance, minor review findings not fixed: two starts at almost the same moment can give two windows; a later start with a bad argument exits without a message in the first window; "Restart as administrator" does not keep a scope from a later start.
@@ -22,10 +24,10 @@
 - [ ] Let the user cancel a running index load (a new scope waits for it now).
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
 - [ ] Add an application icon and a version resource to `lsplus-gui.exe`.
+- [ ] Add a CI workflow to https://github.com/fbanyai/lsplus (clippy and `cargo test --workspace` on a Windows runner) and a licence file. The repository is public and has neither.
 - [ ] Decide if the GUI additions stay: the `lsplus-gui [PATH] [PATTERN]` start arguments, no search for an empty query, the 1,000,000-row and 100,000-sort limits. The user did not ask for them.
 - [ ] Check by hand in a real terminal: the `lsplus: N matches in T` stderr line and the live flush of `-l`. The refuter's shell had no console, so it checked these only by reading the code.
 - [ ] Run the walk with an unreadable subdirectory (non-elevated, for example `C:\Windows\System32\config` below the PATH). Expect one stderr line for each such directory, with the path and the Win32 code. Only code-traced so far.
-- [ ] Decide push and merge. No branch is pushed. `feat/lsplus-gui` depends on the unmerged `feat/lsplus-cli` (from `dev`), so merge the CLI branch first. Commits that do not build alone: each commit before `cb3b562`, and `d3b1f57` (its `windows` features are in `d2843f5`). Squash on merge if that matters.
 - [ ] Add a `MetadataSource` that parses `$MFT` records (`$STANDARD_INFORMATION`, `$DATA`), so that `-l`, `--json` and size/time filters do not open each file (`src/ntfs/meta.rs` trait).
 - [ ] Show all names of a hard-linked file (needs `$FILE_NAME` attributes from a `$MFT` parser).
 - [ ] Measure the cold enumeration on an SSD volume with 1-2 M entries and add the numbers to README "Benchmarks". The only numbers are from `D:` (5.7 M entries, 6.2 GB MFT, disk-bound).
@@ -37,20 +39,15 @@
 
 ## Sessions
 
-### 2026-12-28 - One-argument `C:\*.log`, `build.ps1`, GUI row actions (open folder, search in folder, move, delete)
-
-- `4b3c804`: one argument with an existing directory part (`C:\*.log`) is PATH and PATTERN, in the CLI and in the GUI start arguments (`cli::split_dir_pattern`). Not with `--regex` or `--full-path`.
-- `3ba9518`: `build.ps1` builds the release binaries and copies them to `D:\Tools\lsplus` (`-Dest` changes the folder). Cargo has no after-build event.
-- GUI row actions: see "Move and delete" in `docs/design.md`. User decision: Delete goes to the Recycle Bin only, after a confirmation. The rule "never write to the scanned volume" now has this one exception (`CLAUDE.md`).
-- Review: the refuter failed the first round. Blocker: a name that ends with a dot or a space made the shell act on a different entry. Major: the context menu used the row index of the click, not the entry that the menu opened on. Minor: U+FFFD display paths, and no journal refresh inside 2 s. All fixed; the second round passed.
-- `lsplus --gui [PATH] [PATTERN]`: starts `lsplus-gui.exe` from the folder of `lsplus.exe`. The first version used `Command` and failed the refuter two times (a pipe reader waited for the GUI). The user picked the `ShellExecuteW` start (`sys::start_program`); that version passed. See "`lsplus --gui`" in `docs/design.md`.
-
 ### 2026-12-28 (3) - Click rules, select all, file type icons, visual corrections
 
 - User requests after a test of the release build: a click selects one row and Ctrl+click toggles; row texts not selectable; closer to the reference image and correct vertical alignment; select and clear all; Program Files not restricted; file type icons in place of the badge. The user confirmed that a double-click (not a single click) opens a file.
 - Defaults that the orchestrator picked: Shift+click replaces the selection and Ctrl+Shift+click adds; the select-all control is a box in the Name header, with the 100,000 limit of the sorts; the "Search" button is gone (not in the reference) and the magnifier starts a search; a `gui.json` with the first default restricted list moves to the new defaults.
 - `8e9cc9a` click rules, select all, labels, Program Files. The icons and the visual work came from one builder with screenshots (isolated `LOCALAPPDATA`).
 - Review: round 1 failed. Major: a double-click on a bottom row hit the new selection bar (also "Delete"; the confirmation still protected the files); a new search waited for all queued select-all parts; the selection bar cost 144 ms a frame with 100,000 members. Minor: the box said "all" past the limit in walk mode; `type_icon` read the file for a full path; no limit on icon types; no mouse way to start a walk search. All fixed. See "Select all", "Selection bar" and "File type icons" in `docs/design.md`.
+- `718ffaf` icons and visual work, `80fdec9` worker and limit fixes, `6a60562` docs. The recheck passed with three minor findings, all fixed: the magnifier during an index load, the icon limit also on folders, a click band at the minimum window height (now 520).
+- The user tested the release build ("Tests are all working") with the flow of this round: click, Ctrl+click, double-click, the header box, a row in Program Files.
+- Merge and push: `dev` and `main` are fast-forwarded to `6a60562`; the work branches `feat/lsplus-cli` and `feat/lsplus-gui` are deleted. The user picked a new public repository, https://github.com/fbanyai/lsplus, with `dev` as the default branch. `718ffaf` does not build alone (it needs `80fdec9`).
 
 ### 2026-12-28 (2) - Single instance, multi-select with batch jobs, restricted paths, Fluent Mica theme
 
@@ -60,6 +57,14 @@
 - Review, single instance and theme: pass, seven minor findings, three fixed (one deadline for a hand-over message, only drive paths from a hand-over, the lost tooltips).
 - Review, batch and restricted: five rounds. Round 1, major: a folder that contains a restricted path was not blocked. Round 2: the junction fix refused each network destination. Round 3: with the network fix, a folder on a mapped or `subst` drive could move into its own subfolder (the targets were text, the destination was resolved). The fix checks the destination as picked and as resolved, and resolves each target. Round 4: that fix holds for mapped drives, `subst` drives, junctions and symlinks, but a network share of a local folder still passed (reproduced with `\\localhost\C$`: Windows put `proj` into `proj\sub\proj`). Round 5, pass: the Move is refused when a target and the destination have different roots and the same volume serial number (`meta::volume_serial_of_path`, `same_volume_by_another_root`). The user approved each extra round and picked this fix. Two cases stay open and were not reproduced (see "Known bugs").
 - The builders ran on three sequential briefs, because the parts share `app.rs` and `view.rs`.
+
+### 2026-12-28 - One-argument `C:\*.log`, `build.ps1`, GUI row actions (open folder, search in folder, move, delete)
+
+- `4b3c804`: one argument with an existing directory part (`C:\*.log`) is PATH and PATTERN, in the CLI and in the GUI start arguments (`cli::split_dir_pattern`). Not with `--regex` or `--full-path`.
+- `3ba9518`: `build.ps1` builds the release binaries and copies them to `D:\Tools\lsplus` (`-Dest` changes the folder). Cargo has no after-build event.
+- GUI row actions: see "Move and delete" in `docs/design.md`. User decision: Delete goes to the Recycle Bin only, after a confirmation. The rule "never write to the scanned volume" now has this one exception (`CLAUDE.md`).
+- Review: the refuter failed the first round. Blocker: a name that ends with a dot or a space made the shell act on a different entry. Major: the context menu used the row index of the click, not the entry that the menu opened on. Minor: U+FFFD display paths, and no journal refresh inside 2 s. All fixed; the second round passed.
+- `lsplus --gui [PATH] [PATTERN]`: starts `lsplus-gui.exe` from the folder of `lsplus.exe`. The first version used `Command` and failed the refuter two times (a pipe reader waited for the GUI). The user picked the `ShellExecuteW` start (`sys::start_program`); that version passed. See "`lsplus --gui`" in `docs/design.md`.
 
 ### 2026-12-15 - GUI crate (egui, Signal Brutalist), structured library API
 
