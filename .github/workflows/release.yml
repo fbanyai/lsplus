@@ -1,0 +1,54 @@
+name: Release
+
+# A version tag starts a release: git tag v0.1.0 && git push origin v0.1.0
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: check
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Compare the tag with the crate versions
+        shell: pwsh
+        run: |
+          $want = $env:GITHUB_REF_NAME -replace '^v', ''
+          $meta = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          foreach ($package in $meta.packages) {
+            if ($package.version -ne $want) {
+              Write-Error "Tag $env:GITHUB_REF_NAME does not agree with $($package.name) $($package.version)"
+              exit 1
+            }
+          }
+
+      - name: Build
+        run: cargo build --release --workspace --locked
+
+      - name: Make the zip file
+        shell: pwsh
+        run: |
+          $zip = "lsplus-$env:GITHUB_REF_NAME-windows-x64.zip"
+          Compress-Archive -Path target\release\lsplus.exe, target\release\lsplus-gui.exe, LICENSE, README.md -DestinationPath $zip
+          "ZIP=$zip" >> $env:GITHUB_ENV
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME $env:ZIP --verify-tag --generate-notes --title "lsplus $env:GITHUB_REF_NAME"

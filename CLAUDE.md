@@ -16,6 +16,7 @@ Rust CLI for Windows: `ls` / `find` that enumerates the NTFS MFT (`FSCTL_ENUM_US
 - Elevated MFT tests (admin prompt, %TEMP% on NTFS, ~5 min): `cargo test --test mft -- --ignored --test-threads=1`
 - Bench: `cargo bench --bench match_speed`
 - Release: `cargo build --release` → `target\release\lsplus.exe`
+- GitHub release: push a `v<version>` tag that agrees with the two `Cargo.toml` versions (`.github/workflows/release.yml`); CI is `.github/workflows/ci.yml`
 - Release and copy: `.\build.ps1` builds the two binaries and copies them to `D:\Tools\lsplus` (`-Dest` changes the folder)
 
 ## Architecture

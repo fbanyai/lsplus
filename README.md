@@ -363,6 +363,17 @@ The MFT tests need an elevated prompt. They are marked `#[ignore]`. To run them:
 cargo test --test mft -- --ignored --test-threads=1
 ```
 
+GitHub Actions runs the lint and the tests on each push to `dev` and `main` and on each pull request (`.github/workflows/ci.yml`).
+
+To publish a release, push a version tag that agrees with the version in the two `Cargo.toml` files:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The release workflow (`.github/workflows/release.yml`) runs the checks, builds the two binaries, and attaches `lsplus-v0.1.0-windows-x64.zip` to a new GitHub release. The binaries have no code signature, so Windows SmartScreen can show a warning.
+
 These tests compare the MFT engine with the directory walk on the same tree, compare sizes and times, count the entries of the volume, and find a file that changes during the scan. They also check that `--cache` follows the USN journal: create, rename, delete, and hard link removal, also with a parent path longer than MAX_PATH. The cache test uses a temporary `LOCALAPPDATA`, so it does not change your real cache. A test also checks that a live index follows the journal (`live_index_follows_the_journal`).
 
 ## Benchmarks
