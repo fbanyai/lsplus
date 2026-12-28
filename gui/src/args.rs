@@ -19,10 +19,18 @@ pub struct StartArgs {
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> StartArgs {
     let args: Vec<OsString> = args.into_iter().collect();
     let mut out = StartArgs::default();
+    let split;
     let (path, pattern) = match args.as_slice() {
         [] => return out,
         [one] if Path::new(one).is_dir() => (Some(one), None),
-        [one] => (None, Some(one)),
+        // `C:\*.log` is the directory `C:\` and the pattern `*.log`.
+        [one] => match lsplus::cli::split_dir_pattern(one) {
+            Some((dir, name)) => {
+                split = (dir.into_os_string(), name);
+                (Some(&split.0), Some(&split.1))
+            }
+            None => (None, Some(one)),
+        },
         [path, pattern] => (Some(path), Some(pattern)),
         _ => {
             out.error = Some("Too many arguments: use lsplus-gui [PATH] [PATTERN]".into());
@@ -88,6 +96,15 @@ mod tests {
         let a = run(&["report*.pdf"]);
         assert_eq!(a.pattern.as_deref(), Some("report*.pdf"));
         assert!(a.path.is_none() && a.error.is_none());
+    }
+
+    #[test]
+    fn one_value_with_a_directory_part_is_path_and_pattern() {
+        let d = dir();
+        let a = run(&[&format!(r"{}\*.log", d.trim_end_matches('\\'))]);
+        assert_eq!(a.path, Some(std::path::absolute(&d).unwrap()));
+        assert_eq!(a.pattern.as_deref(), Some("*.log"));
+        assert!(a.error.is_none());
     }
 
     #[test]

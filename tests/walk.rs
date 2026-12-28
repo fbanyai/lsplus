@@ -234,6 +234,20 @@ fn single_argument_is_pattern_when_not_a_directory() {
 }
 
 #[test]
+fn single_argument_with_a_directory_part_is_path_and_pattern() {
+    let t = tree();
+    let base = t.arg();
+    let (n, out) = run(WALK, &["-r", &format!(r"{base}\*.rs")]);
+    assert_eq!(n, 3, "{out}");
+    assert_eq!(lines(&out, &base), [r"src\deep\inner\leaf.rs", r"src\lib.rs", r"src\main.rs"]);
+    let (n, out) = run(WALK, &[&format!("{base}/src/main")]);
+    assert_eq!((n, out.trim_end().ends_with("main.rs")), (1, true), "{out}");
+    let cli = Cli::try_parse_from(["lsplus", "-e", &format!(r"{base}\*.rs")]).unwrap();
+    let err = app::run(&cli, WALK, Vec::new(), false).unwrap_err();
+    assert!(err.to_string().contains("invalid regex"), "a regex stays whole: {err}");
+}
+
+#[test]
 fn long_paths_are_walked() {
     let t = TempTree::new("long");
     let segment = "d".repeat(60);

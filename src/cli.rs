@@ -1,6 +1,7 @@
 //! Command-line interface.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 use clap::{ArgGroup, Parser, ValueEnum};
 
@@ -21,6 +22,7 @@ pub enum ColorChoice {
     version,
     group(ArgGroup::new("format").args(["long", "one_per_line", "json", "csv", "print0"])),
     after_help = "With one argument, an existing directory is the PATH; anything else is the PATTERN.\n\
+                  A value such as C:\\*.log is the PATH C:\\ and the PATTERN *.log (not with --regex or --full-path).\n\
                   Recursive searches read the MFT when the process is elevated; otherwise they walk directories.\n\
                   Exit codes: 0 = matches found, 1 = no matches, 2 = error."
 )]
@@ -138,9 +140,31 @@ pub struct Cli {
     pub cache: bool,
 }
 
+/// Splits one argument such as `C:\*.log` into an existing directory and a name pattern.
+/// Returns `None` when the argument has no directory part or that part is not a directory.
+pub fn split_dir_pattern(arg: &OsStr) -> Option<(PathBuf, OsString)> {
+    let path = Path::new(arg);
+    let dir = path.parent().filter(|d| d.is_dir())?;
+    Some((dir.to_path_buf(), path.file_name()?.to_os_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_a_directory_from_a_name_pattern() {
+        let dir = std::env::temp_dir();
+        for sep in ['\\', '/'] {
+            let arg = OsString::from(format!("{}{sep}*.log", dir.to_string_lossy().trim_end_matches('\\')));
+            let (d, pattern) = split_dir_pattern(&arg).unwrap();
+            assert_eq!(pattern.to_str(), Some("*.log"));
+            assert_eq!(std::fs::canonicalize(d).unwrap(), std::fs::canonicalize(&dir).unwrap());
+        }
+        assert_eq!(split_dir_pattern(OsStr::new(r"C:\*.log")), Some((PathBuf::from(r"C:\"), "*.log".into())));
+        assert_eq!(split_dir_pattern(OsStr::new("*.log")), None, "no directory part");
+        assert_eq!(split_dir_pattern(OsStr::new(r"Z:\no\such\folder\*.log")), None, "the directory does not exist");
+    }
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("lsplus").chain(args.iter().copied()))

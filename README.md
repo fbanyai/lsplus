@@ -79,6 +79,7 @@ lsplus [OPTIONS] [PATH] [PATTERN]
 - `PATTERN` is a substring of the name by default, with smart case: case is ignored unless the pattern has an upper-case letter.
 - A pattern with `*` or `?` is a glob (`lsplus ls*.exe`), because Windows names cannot contain these characters. In such a pattern, `[`, `]`, `{` and `}` match themselves, because they are valid in names. For character classes or `{a,b}`, use `-g`. For a regex, use `-e`.
 - With one argument, an existing directory is the `PATH`. Any other value is the `PATTERN`. To search for a pattern that is also a directory name, give both: `lsplus . src`.
+- One argument with a directory part, such as `C:\*.log`, is the `PATH` `C:\` and the `PATTERN` `*.log`. This does not apply with `--regex` or `--full-path`, where the pattern can contain a separator.
 
 ### Examples
 

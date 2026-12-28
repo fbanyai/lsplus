@@ -8,7 +8,7 @@ use anyhow::{anyhow, bail, Context};
 use rayon::prelude::*;
 
 use crate::cache::{self, CacheOutcome};
-use crate::cli::{Cli, ColorChoice};
+use crate::cli::{split_dir_pattern, Cli, ColorChoice};
 use crate::filter::{compile_pattern, now_filetime, parse_exts, parse_time, Filter};
 use crate::index::{record_number, Index, PathResolver, Scope, ScopeFilter, ROOT_RECORD};
 use crate::ntfs::error::ERROR_ACCESS_DENIED;
@@ -61,8 +61,15 @@ fn resolve(cli: &Cli, stdout_is_terminal: bool) -> anyhow::Result<Options> {
         (Some(p), Some(pat)) => (Some(p.clone()), Some(pat.clone())),
         (Some(p), None) if Path::new(p).is_dir() => (Some(p.clone()), None),
         (Some(p), None) => {
-            let pat = p.to_str().ok_or_else(|| anyhow!("PATTERN is not valid Unicode: {}", p.to_string_lossy()))?;
-            (None, Some(pat.to_string()))
+            // `C:\*.log` is the directory `C:\` and the pattern `*.log`. A regex or a full-path
+            // pattern can contain a separator, so those stay whole.
+            let split = if cli.regex || cli.full_path { None } else { split_dir_pattern(p) };
+            let (dir, pat) = match split {
+                Some((dir, name)) => (Some(dir.into_os_string()), name),
+                None => (None, p.clone()),
+            };
+            let pat = pat.to_str().ok_or_else(|| anyhow!("PATTERN is not valid Unicode: {}", p.to_string_lossy()))?;
+            (dir, Some(pat.to_string()))
         }
         (None, _) => (None, None),
     };
