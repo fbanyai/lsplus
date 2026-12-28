@@ -39,6 +39,12 @@ fn path_in(local_app_data: &Path) -> PathBuf {
     local_app_data.join("lsplus").join("gui.json")
 }
 
+/// The lock file of the running instance, next to the settings file.
+pub fn lock_path() -> Option<PathBuf> {
+    let dir = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty())?;
+    Some(path_in(Path::new(&dir)).with_file_name("gui.lock"))
+}
+
 /// Reads the settings from `LOCALAPPDATA`.
 pub fn open() -> Loaded {
     load_with(std::env::var_os("LOCALAPPDATA"))

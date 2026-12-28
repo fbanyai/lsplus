@@ -12,6 +12,7 @@ use lsplus::output::Item;
 use crate::args::StartArgs;
 use crate::config::{self, Config};
 use crate::engine::{Engine, Event, Kind, Request};
+use crate::instance::{Guard, Message as InstanceMessage};
 use crate::launcher::Launcher;
 use crate::query::QueryState;
 use crate::results::SortKey;
@@ -39,6 +40,10 @@ pub struct App {
     pub(crate) launcher: Launcher,
     tray: Tray,
     quitting: bool,
+    /// The lock of the one running GUI. `None` when the lock cannot be used.
+    instance: Option<Guard>,
+    /// Messages from later instances.
+    instance_events: Option<Receiver<InstanceMessage>>,
     picker: Option<Receiver<Option<PathBuf>>>,
     /// The running move or delete. `Ok(true)`: the disk changed.
     file_op: Option<Receiver<Result<bool, String>>>,
@@ -49,11 +54,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, args: StartArgs) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        args: StartArgs,
+        mut instance: Option<Guard>,
+        instance_notice: Option<String>,
+    ) -> Self {
         theme::install(&cc.egui_ctx);
         let loaded = config::open();
         let mut config = loaded.config;
-        let mut notices: Vec<String> = loaded.message.into_iter().collect();
+        let mut notices: Vec<String> = loaded.message.into_iter().chain(instance_notice).collect();
+        let instance_ctx = cc.egui_ctx.clone();
+        let instance_events = instance.as_mut().map(|guard| guard.listen(move || instance_ctx.request_repaint()));
         let first_start = config.scope.is_none();
         let saved = config.scope.clone().unwrap_or_else(|| {
             fixed_drives().into_iter().next().unwrap_or_else(|| {
@@ -93,6 +105,8 @@ impl App {
             launcher: Launcher::default(),
             tray,
             quitting: false,
+            instance,
+            instance_events,
             picker: None,
             file_op: None,
             menu_path: None,
@@ -149,6 +163,7 @@ impl App {
         self.poll_picker();
         self.poll_file_op();
         self.poll_tray(ctx);
+        self.poll_instance(ctx);
         self.handle_close(ctx);
 
         self.sync_query();
@@ -187,12 +202,7 @@ impl App {
         let commands: Vec<Command> = self.tray.commands().collect();
         for command in commands {
             match command {
-                Command::ShowMain => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    self.focus_search = true;
-                }
+                Command::ShowMain => self.raise_window(ctx),
                 Command::ToggleLauncher => {
                     self.launcher.toggle();
                     if self.launcher.open {
@@ -205,6 +215,45 @@ impl App {
                 Command::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn raise_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.focus_search = true;
+    }
+
+    /// A later start hands over its arguments. The folder is the scope for this run only. The
+    /// sender is not trusted: it can set only the scope and the query text.
+    fn poll_instance(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.instance_events else {
+            return;
+        };
+        let messages: Vec<InstanceMessage> = rx.try_iter().collect();
+        for message in messages {
+            self.raise_window(ctx);
+            let scope = message.path.filter(|p| p.is_dir()).filter(|p| *p != self.scope);
+            let has_pattern = message.pattern.is_some();
+            if let Some(pattern) = message.pattern {
+                self.query.text = pattern;
+            }
+            if let Some(scope) = scope {
+                // Walk mode starts the search after the new scope is ready.
+                self.core.autostart = has_pattern;
+                self.switch_scope(scope);
+            } else if has_pattern {
+                match self.core.phase {
+                    Phase::Loading { .. } => self.core.autostart = true,
+                    // Walk mode waits for Enter otherwise. MFT mode searches after the debounce.
+                    Phase::Ready(Kind::Walk) => {
+                        self.sync_query();
+                        self.start_search();
+                    }
+                    Phase::Ready(Kind::Mft) => {}
                 }
             }
         }
@@ -401,7 +450,12 @@ impl App {
         }
         self.config.scope = Some(scope.clone());
         self.save_config();
-        self.scope = PathBuf::from(scope);
+        self.switch_scope(PathBuf::from(scope));
+    }
+
+    /// Searches in `scope` without saving it.
+    fn switch_scope(&mut self, scope: PathBuf) {
+        self.scope = scope;
         // One worker handles the requests in order, and the last scope request wins.
         let scope_id = self.core.scope_id + 1;
         self.core.reset_for_scope(scope_id, &self.query);
@@ -428,12 +482,21 @@ impl App {
 
     /// Starts this program again with the administrator right and ends this process.
     pub(crate) fn restart_as_admin(&mut self) {
+        // The new copy must find the lock free, else it hands over and exits.
+        if let Some(guard) = &mut self.instance {
+            guard.release();
+        }
         match restart_elevated() {
             Ok(()) => {
                 self.quitting = true;
                 self.ctx.send_viewport_cmd(ViewportCommand::Close);
             }
-            Err(e) => self.error(format!("Cannot restart as administrator: {e}")),
+            Err(e) => {
+                self.error(format!("Cannot restart as administrator: {e}"));
+                if let Some(Err(e)) = self.instance.as_mut().map(Guard::retake) {
+                    self.error(format!("Cannot hold the single-instance lock again: {e}"));
+                }
+            }
         }
     }
 }
