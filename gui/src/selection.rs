@@ -251,12 +251,24 @@ impl Plan {
     /// The real folder of `dest` for a Move. A link is followed, so that the checks see where the
     /// files go. The `Err` text says why the folder is refused.
     pub fn resolve_destination(&self, dest: &Path, restricted: &Restricted) -> Result<PathBuf, String> {
-        let real = std::fs::canonicalize(dest).map_err(|e| format!("Cannot resolve the destination {}: {e}", dest.display()))?;
-        let real = PathBuf::from(strip_verbatim(&real.to_string_lossy()));
-        match self.destination_problem(&real.to_string_lossy(), restricted) {
-            Some(problem) => Err(problem),
-            None => Ok(real),
+        // First the folder as the user picked it, against the targets as the search shows them.
+        if let Some(problem) = self.destination_problem(&dest.to_string_lossy(), restricted) {
+            return Err(problem);
         }
+        let real = real_path(dest).map_err(|e| format!("Cannot resolve the destination {}: {e}", dest.display()))?;
+        if let Some(problem) = self.destination_problem(&real, restricted) {
+            return Err(problem);
+        }
+        // A mapped drive, a `subst` drive or a link gives a target a different text from the
+        // real destination. So the real folder of each target is compared too.
+        let parts = components(&real).ok_or_else(|| format!("Cannot use the destination {}", dest.display()))?;
+        for target in &self.targets {
+            let real_target = real_path(target).map_err(|e| format!("Cannot resolve the entry {}: {e}", target.display()))?;
+            if components(&real_target).is_some_and(|t| parts.starts_with(&t)) {
+                return Err("The destination is one of the entries to move, or inside one".to_string());
+            }
+        }
+        Ok(PathBuf::from(real))
     }
 
     /// Why `dest` is no destination for Move, or `None` when it is allowed. A restricted tree,
@@ -271,8 +283,63 @@ impl Plan {
     }
 }
 
+/// A resolved path without its verbatim prefix: `\\?\C:\x` gives `C:\x`, and `\\?\UNC\srv\share`
+/// gives `\\srv\share`. The shell does not read the prefix, so a network folder needs this form.
+fn plain_path(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => strip_verbatim(path).to_string(),
+    }
+}
+
+/// The real path of `path`, with links and drive mappings followed, in the plain form.
+fn real_path(path: &Path) -> std::io::Result<String> {
+    Ok(plain_path(&std::fs::canonicalize(path)?.to_string_lossy()))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_destination_inside_a_target_is_refused_also_through_a_different_path_text() {
+        let base = std::env::temp_dir().join(format!("lsplus-gui-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (real, alias) = (base.join("real"), base.join("alias"));
+        std::fs::create_dir_all(real.join(r"proj\sub")).unwrap();
+        std::fs::create_dir_all(real.join("other")).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&alias).arg(&real).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let r = Restricted::new(&[], &[]);
+
+        // The target has the alias text, as a mapped drive gives it. The destination has the real text.
+        let plan = Plan { targets: vec![alias.join("proj")], ..Plan::default() };
+        assert!(plan.destination_problem(&real.join(r"proj\sub").to_string_lossy(), &r).is_none(), "the text check misses it");
+        assert!(plan.resolve_destination(&real.join(r"proj\sub"), &r).unwrap_err().contains("inside one"));
+        assert!(plan.resolve_destination(&real.join("proj"), &r).unwrap_err().contains("inside one"), "the target itself");
+        assert!(plan.resolve_destination(&real.join("other"), &r).is_ok(), "a sibling is allowed");
+
+        // The reverse: the target has the real text and the destination has the alias text.
+        let plan = Plan { targets: vec![real.join("proj")], ..Plan::default() };
+        assert!(plan.resolve_destination(&alias.join(r"proj\sub"), &r).unwrap_err().contains("inside one"));
+
+        // A target that cannot be resolved refuses the move.
+        let plan = Plan { targets: vec![real.join("gone")], ..Plan::default() };
+        assert!(plan.resolve_destination(&real.join("other"), &r).unwrap_err().contains("Cannot resolve the entry"));
+
+        std::fs::remove_dir(&alias).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_resolved_path_loses_its_verbatim_prefix() {
+        assert_eq!(plain_path(r"\\?\C:\data\x"), r"C:\data\x");
+        assert_eq!(plain_path(r"\\?\UNC\srv\share\Backup"), r"\\srv\share\Backup", "a network folder");
+        assert_eq!(plain_path(r"\\srv\share"), r"\\srv\share");
+        assert_eq!(plain_path(r"D:\x"), r"D:\x");
+        // The shell accepts the plain network form and refuses the verbatim one.
+        assert!(lsplus::ntfs::sys::file_op_supported(Path::new(&plain_path(r"\\?\UNC\srv\share\Backup"))).is_ok());
+        assert!(lsplus::ntfs::sys::file_op_supported(Path::new(r"\\?\UNC\srv\share\Backup")).is_err());
+    }
+
     use lsplus::index::attr;
     use lsplus::ntfs::meta::FileMeta;
 
@@ -532,7 +599,10 @@ mod tests {
         assert!(made.status.success(), "{made:?}");
         let keep_real = strip_verbatim(&std::fs::canonicalize(&keep).unwrap().to_string_lossy()).to_string();
         let r = Restricted::new(&[keep_real], &[]);
-        let plan = Plan::build(&[entry(r"C:\a\f.txt", 0)], &r);
+        let source = base.join("f.txt");
+        std::fs::write(&source, "x").unwrap();
+        let plan = Plan::build(&[entry(&source.to_string_lossy(), 0)], &r);
+        assert_eq!(plan.targets, std::slice::from_ref(&source));
         assert!(plan.destination_problem(&link.to_string_lossy(), &r).is_none(), "the text check misses the link");
         assert!(plan.resolve_destination(&link, &r).unwrap_err().contains("restricted"));
         let real = plan.resolve_destination(&free, &r).unwrap();
