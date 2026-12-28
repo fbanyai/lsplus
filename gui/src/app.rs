@@ -147,6 +147,15 @@ impl App {
         self.core.kind()
     }
 
+    /// `true` when a change of the query starts a search. An elevated process loads the index of
+    /// the volume, and a search during the load shows the matches so far.
+    pub(crate) fn searches_while_typing(&self) -> bool {
+        match self.kind() {
+            Some(kind) => kind == Kind::Mft,
+            None => self.elevated,
+        }
+    }
+
     pub(crate) fn error(&mut self, text: impl Into<String>) {
         self.core.error(text);
     }
@@ -191,7 +200,7 @@ impl App {
         self.handle_close(ctx);
 
         self.sync_query();
-        if self.kind() == Some(Kind::Mft) {
+        if self.searches_while_typing() {
             if let Some(changed) = self.core.last_change {
                 let wait = DEBOUNCE.saturating_sub(changed.elapsed());
                 if wait.is_zero() {
@@ -378,8 +387,9 @@ impl App {
         }
     }
 
+    /// Not while the index loads: the rows of the load do not follow a change on the disk.
     pub(crate) fn file_op_enabled(&self) -> bool {
-        self.file_op.is_none()
+        self.file_op.is_none() && self.kind().is_some()
     }
 
     /// `true` when the row at `index` is still the entry that the context menu opened on.

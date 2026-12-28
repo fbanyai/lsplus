@@ -4,10 +4,13 @@
 
 ## Open TODOs
 
-- [ ] Run the elevated MFT tests on the final code: `cargo test --test mft -- --ignored --test-threads=1`. The last run was before commits `18233e7`..`9c82b24` (glob detection, bare drive, timing line, grouped `-l`; `app.rs` `search_mft` changed) and before the GUI session, which added `live_index_follows_the_journal`. The GUI session shell was not elevated.
-- [ ] Find why a non-elevated run of the ignored MFT tests did not end (20+ minutes, stopped by hand). The tests must fail fast without elevation.
+- [ ] GUI: the first query late in a slow index load can stop the worker for some seconds (saved-up lookup time, no cancel check without a match). From the code, not seen.
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
-- [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted.
+- [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted. Also a search during the index load (no cache file): the user saw the rows arrive at once; still to check: the change to the complete list, the selection kept, Move and Delete disabled.
+- [ ] Launcher: Enter during the index load, before the first row arrives, is lost and not deferred.
+- [ ] Low value: select all above the limit, together with a refused sort, shows only the sort message.
+- [ ] Measure a GUI search with a size or time filter and no name pattern during the index load. It reads the metadata of each candidate two times and can make the load much slower (not measured).
+- [ ] A full rescan inside `LiveIndex::refresh` (journal gap) does not show rows while it runs.
 - [ ] Check by hand: the quick launcher (Ctrl+Alt+Space, also in an elevated process), the tray menu, hide to the tray and show again, the wake-up of a hidden window, the launcher position and focus. Not seen on screen.
 - [ ] Compare the Fluent Mica screens with `docs/gui/fluent-mica.png`: a selected row, the summary bar, a message, the dialogs, the quick launcher and the MFT-mode results. Only one walk-mode results screen was seen. Seen in round 3 (walk mode, forced state): selected rows, the selection bar, the launcher, the file type icons. Not seen: hover fill, the resize line and a column drag, a display scale above 100 %, MFT mode, link, `.exe` and `.lnk` icons, the fallback tile.
 - [ ] Check the selection and the batch jobs by hand: click, Ctrl+click, Shift+click, the header box (select all, also in MFT mode with many matches, then a new search at once), the summary bar, a batch Move and a batch Delete, a batch with restricted entries (the skip count), a restricted single row (Move and Delete disabled with a hover text).
@@ -33,7 +36,7 @@
 - [ ] Run the walk with an unreadable subdirectory (non-elevated, for example `C:\Windows\System32\config` below the PATH). Expect one stderr line for each such directory, with the path and the Win32 code. Only code-traced so far.
 - [ ] Add a `MetadataSource` that parses `$MFT` records (`$STANDARD_INFORMATION`, `$DATA`), so that `-l`, `--json` and size/time filters do not open each file (`src/ntfs/meta.rs` trait).
 - [ ] Show all names of a hard-linked file (needs `$FILE_NAME` attributes from a `$MFT` parser).
-- [ ] Measure the cold enumeration on an SSD volume with 1-2 M entries and add the numbers to README "Benchmarks". The only numbers are from `D:` (5.7 M entries, 6.2 GB MFT, disk-bound).
+- [ ] Measure the cold enumeration on an SSD volume with 1-2 M entries and add the numbers to README "Benchmarks". The README has warm or unknown-state runs of `C:` (1.77 M entries, 9 s) and cold runs of `D:` only (5.7 M entries, 6.2 GB MFT, disk-bound).
 
 ## Known bugs
 
@@ -41,6 +44,23 @@
 - GUI Move, not reproduced: a folder can move into its own subfolder in two cases that the volume serial check does not see. (1) Two shares that overlap on a server that gives each share its own serial number (Samba can do this): `\\nas\a\proj` into `\\nas\b\sub`, where `b` is `a\proj`. (2) A target that contains a volume mount point or a junction to the destination volume: move `D:\mnt` into `E:\x`, where `D:\mnt\vol2` is `E:`. No server and no spare volume were available for a test.
 
 ## Sessions
+
+### 2026-12-28 (6) - Folder lookups during the scan
+
+- The user ran the elevated tests (all 7 passed) and saw that `*.md` on `C:\` took 7 s to show the first match, `*.log` not. Cause: the `.md` files are read early, but `C:\Users\Admin` and `C:\Program Files` have MFT records near the end, and a match waited for all its folders.
+- `senior-engineer` added the folder lookups. See "Live results" in `docs/design.md`.
+- Review: round 1 failed with one finding (after a higher folder changed, later matches still got its old path until the nearest folder was read). It was fixed, and the recheck passed: 60,000 random trees with changes, 40,000 without. 24,292 real folders on `C:` agreed with the directory listing.
+- The MFT tests now fail at once without elevation (`eedeb59`). Before, a test with a second thread did not end.
+- Checks: lint clean, 347 tests pass. Run by the user, elevated: the new test passed (2,431 folders equal to the scan). First `*.md` match on `C:\`: 9.2 s and 1,564,672 entries before, 30 ms and 8,192 entries after. In the GUI, the rows came at once during the load. The full `*.md` scan took 9.1 s to `$null` and 8.8 s to the terminal, so the terminal output does not slow it. One earlier run took 18.7 s; it did not occur again.
+- README: a "Live results" section, the measured times of `C:`, and the MFT test description back below its command.
+
+### 2026-12-28 (5) - Live results in the CLI and the GUI
+
+- User request: "show the results in lsplus as they are found". The user chose all four cases: CLI elevated (MFT), GUI elevated (MFT), CLI to a pipe or a file, GUI directory walk. The reason: these cases showed nothing until a step ended.
+- `a74bf87` "feat: show matches while the volume scan runs" and `b4586b3` "feat(gui): show matches while the index loads". See "Live results" in `docs/design.md`.
+- The orchestrator wrote the first version directly, although the change was large. The user asked about the agent rules and then had three rules added to the global `CLAUDE.md`.
+- Review: round 1 failed with four major findings and one minor finding (select all above the limit stayed on; rows of an old query stayed selected; the launcher opened a different entry than the highlighted one; `-l` without `-r` printed parts with no header; the launcher cursor was not reset). `senior-engineer` fixed them, and the recheck passed.
+- Checks: 245,139 random cases gave the same set as the search on the complete index; 327 tests pass. The 7 elevated MFT tests passed on 2026-12-28 (475 s, run by the user). The GUI was not seen on screen.
 
 ### 2026-12-28 (4) - Licence, CI and release workflows, rationale, logo and icons, first release
 

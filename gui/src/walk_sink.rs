@@ -1,4 +1,4 @@
-//! The sink that feeds the walk results to the UI in batches.
+//! The sink that feeds the results of a walk or of a running index load to the UI in batches.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,10 +37,19 @@ impl<F: FnMut(Vec<Item>, u64)> WalkSink<F> {
 
     /// Sends the last items and returns the match count.
     pub fn finish(mut self) -> u64 {
-        if !self.batch.is_empty() || self.reported != self.total {
+        self.flush_waiting();
+        self.total
+    }
+
+    /// `true` while the table still takes rows. After that, only the count goes on.
+    pub fn keeps_rows(&self) -> bool {
+        self.kept < self.cap
+    }
+
+    fn flush_waiting(&mut self) {
+        if self.reported != self.total {
             self.flush();
         }
-        self.total
     }
 }
 
@@ -62,6 +71,11 @@ impl<F: FnMut(Vec<Item>, u64)> ItemSink for WalkSink<F> {
     }
 
     fn end_group(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn idle(&mut self) -> io::Result<()> {
+        self.flush_waiting();
         Ok(())
     }
 }
@@ -109,6 +123,23 @@ mod tests {
         assert_eq!(items.len(), 5);
         assert_eq!(items[4].path, r"C:\dir\file4.txt");
         assert_eq!(totals.last(), Some(&900), "the last count is sent although no item is kept");
+    }
+
+    #[test]
+    fn waiting_items_go_out_when_no_match_arrives() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut sink = WalkSink::new(Arc::new(AtomicBool::new(false)), 1, |batch, total| sent.borrow_mut().push((batch.len(), total)));
+        sink.last_flush = Instant::now() + Duration::from_secs(60); // no flush by time in `push`
+        sink.push(item(0)).unwrap();
+        assert!(sent.borrow().is_empty());
+        sink.idle().unwrap();
+        sink.idle().unwrap();
+        assert_eq!(*sent.borrow(), [(1, 1)], "one flush, and none when nothing waits");
+        sink.last_flush = Instant::now() + Duration::from_secs(60);
+        sink.push(item(1)).unwrap();
+        assert!(!sink.keeps_rows());
+        sink.idle().unwrap();
+        assert_eq!(*sent.borrow(), [(1, 1), (0, 2)], "past the cap the count still goes out");
     }
 
     #[test]

@@ -12,6 +12,7 @@ A fast `ls` and `find` for Windows. With administrator rights, it reads the NTFS
 <p align="center"><em>Type a part of a name and get each match on the drive, with its folder, size and date. The same search runs from the command line.</em></p>
 
 - **Fast**: a recursive search reads the MFT of the volume in one pass. With `--cache`, a repeated search over 5.7 million entries takes about 1 second.
+- **Live results**: matches show while the scan runs. On a volume with 1.77 million entries, the first `*.md` match came after 30 ms, and the full scan took 9 seconds.
 - **Familiar**: `lsplus` lists a directory like `ls`. `lsplus -r C:\ report` searches like `find` or `locate`. `-l` prints like `ls -l` and `ls -lR`.
 - **Flexible matching**: substring with smart case, glob (`*.rs`), regex, full-path matching, and filters for type, extension, size and time.
 - **Script-friendly**: NDJSON, CSV, NUL-separated output, `--count`, and clear exit codes.
@@ -181,6 +182,8 @@ lsplus -r --cache C:\ report
 | 1    | No matches                                                |
 | 2    | Error (bad option, missing path, `--require-mft` failure) |
 
+If the MFT scan fails after lsplus printed a match, it ends with an error, partial output and code 2. It does not start the directory walk, which would print matches again. With no match printed, it uses the walk, except with `--require-mft`.
+
 A closed pipe (`lsplus -r C:\ | head`) stops the output without an error message.
 
 When stdout is a terminal, lsplus ends with one line on stderr that gives the number of matches and the time, for example `lsplus: 14 matches in 1.23s`. When the output goes to a pipe or a file, it does not print this line. `--stats` gives the time of each phase.
@@ -204,10 +207,11 @@ Dec 12 09:33  100 lib.rs
 Dec 12 09:34 3000 main.rs
 ```
 
-- The MFT engine prints the directories in `ls -lR` order (each directory before its subdirectories), with the names sorted in each group. The fast name match finishes first, then the groups print one by one while lsplus reads the sizes and times.
+- The MFT engine prints groups about every 500 ms during the scan. A directory can then show in more than one group, each with its own partial `total`. The `ls -lR` order (each directory before its subdirectories) holds only inside each part, with the names sorted in each group. With a good `--cache` file, `--sort` or `--reverse`, the full output is in that order.
 - The directory walk prints each group when it has read that directory, so the first group comes at once. The groups come in the order in which the directories are read.
 - `--sort` and `--reverse` act inside each group. `--limit` counts entries, not groups. With `--sort` or `--reverse`, `--limit N` takes the top N of all results first, then prints them in groups.
-- When stdout is a terminal, lsplus flushes the output after each line or group, so that results show as they are found.
+- Without `-r` (maximum depth 1), the MFT engine waits for the end of the scan, because no header separates the parts.
+- When stdout is a terminal, lsplus flushes the output after each line or group, so that results show as they are found. A pipe or a file gets the matches after about 100 ms at most.
 
 ## Options
 
@@ -234,7 +238,7 @@ Dec 12 09:34 3000 main.rs
 | `-H`, `--human-readable`        | Sizes such as `1.5K`, `20M`                                                                          |
 | `--sort name\|size\|mtime\|ext` | Sort ascending. Without `--sort`, results stream in enumeration order                                |
 | `--reverse`                     | Reverse the order                                                                                    |
-| `--limit N`                     | At most N results                                                                                    |
+| `--limit N`                     | At most N results. Without `--sort`, they are the first ones found                                   |
 | `--count`                       | Print only the number of matches                                                                     |
 | `--stats`                       | Engine, entries scanned, matches, time per phase and peak memory, on stderr                          |
 | `--require-mft`                 | Fail when the MFT engine is not available                                                            |
@@ -244,6 +248,7 @@ Dec 12 09:34 3000 main.rs
 Notes:
 
 - To give a negative size, write `--size=-1G` or `--size -1G`.
+- With the MFT engine, `--limit N` stops the volume scan early, and `--stats` then counts only the entries scanned so far. The scan does not stop early with `--cache` (the cache file needs the complete index), `--sort`, `--reverse`, `--count`, or `-l` without `-r`.
 - A size filter does not match directories. A time filter matches files and directories.
 - Without `-a`, lsplus does not show hidden or system entries, and it does not enter hidden or system directories. A hidden `PATH` is still listed.
 
@@ -272,6 +277,17 @@ The MFT engine is not available in these cases:
 Use `--require-mft` to make each of these cases an error (exit code 2).
 
 The MFT enumeration does not give the size or the timestamps. lsplus gets them only when the output (`-l`, `--json`, `--csv`), the sort (`--sort size|mtime`) or a filter (`--size`, `--newer`, `--older`) needs them. It gets them only for the entries that pass the name and type filters, in parallel, with `OpenFileById`.
+
+### Live results
+
+The MFT engine prints each match during the scan, when its full path is known.
+
+- **Late folders**: an entry can come before its folders in MFT order. lsplus then asks Windows for each missing folder, one time, so that the match prints at once. These lookups have a time limit (100 ms plus 5% of the scan time). After it, an entry waits for its folders.
+- **Changes during the scan**: if a folder is renamed or moved, a match that is already printed keeps the old path.
+- **Orphans**: they print at the end.
+- **Options that wait for the end of the scan**: `--sort`, `--reverse`, `--count`, and `-l` without `-r`.
+- **Cache**: with a good `--cache` file, there is no scan.
+- **`--stats`**: it shows the phase "index and search" and, if lsplus read sizes or times, "metadata during the scan". The line "folder lookups during the scan" gives the number of lookups and their time.
 
 ### Cache
 
@@ -307,7 +323,8 @@ Only one GUI runs for each user. A later start shows the window of the first one
 ### Engines
 
 - **Elevated, on NTFS**: MFT mode. The index loads one time (from the `--cache` file when it exists). Each change of the query starts a search after about 120 ms. The index follows the USN journal.
-- **Not elevated, or not NTFS**: walk mode. Press Enter to start the search. Results show while they arrive. The "Restart as administrator" button starts the GUI again with elevation. The GUI never asks for elevation at start.
+  - A query that you type during the index load starts a search. The table shows at most 5,000 matches during the load, and the count includes all matches. After the load, the same search runs on the complete index and replaces the rows. The selection stays. Move and Delete are disabled during the load. A load from a good cache file shows no rows before it ends. If the load fails, the walk starts again from zero.
+- **Not elevated, or not NTFS**: walk mode. Press Enter to start the search. Results show while they arrive, also when matches are far apart. The "Restart as administrator" button starts the GUI again with elevation. The GUI never asks for elevation at start.
 
 ### Window
 
@@ -394,6 +411,14 @@ The MFT tests need an elevated prompt. They are marked `#[ignore]`. To run them:
 cargo test --test mft -- --ignored --test-threads=1
 ```
 
+Without elevation, they fail at once. They check these points:
+
+- The MFT engine and the directory walk give the same entries, sizes and times for the same tree.
+- A file that changes during the scan is found.
+- The matches printed during the scan are complete and not repeated.
+- The folder lookups during the scan agree with the scan records.
+- `--cache` and a live index follow the USN journal: create, rename, delete and hard link removal, also with a parent path longer than MAX_PATH. These tests use a temporary `LOCALAPPDATA`, so they do not change your real cache.
+
 GitHub Actions runs the lint and the tests on each push to `dev` and `main` and on each pull request (`.github/workflows/ci.yml`).
 
 To publish a release, push a version tag that agrees with the version in the two `Cargo.toml` files:
@@ -404,8 +429,6 @@ git push origin v0.1.0
 ```
 
 The release workflow (`.github/workflows/release.yml`) runs the checks, builds the two binaries, and attaches `lsplus-v0.1.0-windows-x64.zip` to a new GitHub release. The binaries have no code signature, so Windows SmartScreen can show a warning.
-
-These tests compare the MFT engine with the directory walk on the same tree, compare sizes and times, count the entries of the volume, and find a file that changes during the scan. They also check that `--cache` follows the USN journal: create, rename, delete, and hard link removal, also with a parent path longer than MAX_PATH. The cache test uses a temporary `LOCALAPPDATA`, so it does not change your real cache. A test also checks that a live index follows the journal (`live_index_follows_the_journal`).
 
 ## Benchmarks
 
@@ -457,14 +480,22 @@ Results on the development machine (volume `D:`, 5.7 million entries, MFT of 6.2
 | `--cache`, warm, count of a pattern    | 1.2 s   |
 | Name match of 5.7 M entries (parallel) | 0.2 s   |
 
-On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets its speed. For a volume with 1 to 2 million entries, expect about one third of these times.
+On this volume, the enumeration reads 6.2 GB of MFT records, so the disk sets its speed.
+
+Results on the volume `C:` of the same machine (1.77 million entries), with the pattern `*.md` (13,708 matches):
+
+| Run                        | Time      |
+| -------------------------- | --------- |
+| First match (`--limit 1`)  | 30 ms     |
+| All matches                | 8.8-9.1 s |
+| `--count`                  | 9.5 s     |
 
 ## Known limits
 
 - **Hard links**: the enumeration gives one name for each MFT record. A file with more than one hard link shows one of its names only.
 - **Elevation**: the MFT engine needs administrator rights. Without them, lsplus uses the directory walk.
 - **Cold start on a large volume**: the first enumeration reads the full MFT. On a disk with a large MFT, this takes seconds or more. Use `--cache` for repeated searches.
-- **Order**: without `--sort`, the MFT engine prints in MFT order. The directory walk prints the entries of `PATH` first, and the order below it changes from run to run. With `-l`, the MFT engine sorts the groups like `ls -lR`; the directory walk prints each group when its directory is read.
+- **Order**: without `--sort`, the MFT engine prints in the order in which the paths become known during the scan (MFT order with a good `--cache` file). The directory walk prints the entries of `PATH` first, and the order below it changes from run to run. With `-l`, the MFT engine sorts the groups like `ls -lR`, but only inside each part that it prints during the scan; the directory walk prints each group when its directory is read.
 - **Orphans**: an entry whose parent is not in the index shows under `<volume>\<orphan>\`. It appears only when `PATH` is the volume root.
 - **Case folding**: smart case with an ASCII pattern uses ASCII case folding. A pattern with non-ASCII letters uses Unicode case folding.
 - **Times**: `-l` shows the local time. `--json` and `--csv` show UTC. `--newer` and `--older` read a date as local midnight.

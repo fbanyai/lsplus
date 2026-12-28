@@ -101,8 +101,8 @@ impl App {
                     if cross_button(ui, CLEAR_SIZE).on_hover_text("Clear").clicked() {
                         self.query.text.clear();
                     }
-                    // Not while the engine loads: a search then has no result set to fill.
-                    if search && self.kind().is_some() {
+                    // Not while the engine is unknown: a walk must not start on its own then.
+                    if search && (self.kind().is_some() || self.searches_while_typing()) {
                         self.start_search();
                     }
                 });

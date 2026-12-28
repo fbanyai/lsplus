@@ -86,6 +86,8 @@ pub struct Session {
     pub pending_open: Option<bool>,
     pub scroll_to: Option<usize>,
     sort_id: u64,
+    /// The search that the items in `results` belong to.
+    items_gen: u64,
     /// Paths of the selected rows while a sort job holds the items.
     kept_paths: (Option<String>, Option<String>),
     /// Requests for the engine. The app sends them.
@@ -119,6 +121,7 @@ impl Session {
             pending_open: None,
             scroll_to: None,
             sort_id: 0,
+            items_gen: 0,
             kept_paths: (None, None),
             outbox: Vec::new(),
             sort_jobs: Vec::new(),
@@ -163,6 +166,13 @@ impl Session {
                     return;
                 }
                 self.phase = Phase::Ready(kind);
+                if kind == Kind::Walk && self.results.holds_items() {
+                    // The index load failed after it sent rows. The walk sends them all again.
+                    self.results.begin_walk();
+                    self.selected = None;
+                    self.selection.clear();
+                    self.launcher_sel = 0;
+                }
                 self.entries = entries;
                 self.journal_active = journal_active;
                 // MFT mode starts it after the debounce. Walk mode waits for Enter otherwise.
@@ -182,11 +192,23 @@ impl Session {
                 if gen != self.generation {
                     return;
                 }
+                // Rows that the index load found for this search are the same matches in another
+                // order, so the selection stays. The keyboard cursor does not: its new row is not
+                // known. Rows of an older search are other matches.
+                let same_matches = self.holds_current_items();
                 self.results.set_view(view, total, shown);
                 self.entries = entries;
                 self.journal_active = journal_active;
                 self.selected = None;
-                self.selection.clear();
+                if !same_matches {
+                    self.selection.clear();
+                } else if self.selection.is_all() {
+                    // It starts again only when the complete list permits it. The members stay.
+                    self.selection.end_all();
+                    self.select_all();
+                } else {
+                    self.selection.forget_anchor();
+                }
                 self.launcher_sel = 0;
                 self.state = SearchState::Done { elapsed };
                 if sort_skipped {
@@ -337,18 +359,28 @@ impl Session {
         self.selection.clear();
         self.message = None;
         self.state = SearchState::Running { since: Instant::now() };
-        if self.kind() == Some(Kind::Walk) {
+        if self.kind() != Some(Kind::Mft) {
+            // A walk, or a search while the index loads: the rows arrive one batch at a time.
             self.results.begin_walk();
+            self.items_gen = self.generation;
             self.selected = None;
+            self.launcher_sel = 0;
         }
         self.outbox.push(Request::Search { gen: self.generation, filter, sort: self.sort, cancel: self.cancel.clone() });
     }
 
-    /// `true` while the shown results do not match the query: the query is invalid, or in MFT
-    /// mode a search is due or runs.
+    /// `true` when the table has rows that arrived as items for the latest search.
+    fn holds_current_items(&self) -> bool {
+        self.results.holds_items() && self.results.shown > 0 && self.items_gen == self.generation
+    }
+
+    /// `true` while the shown results do not match the query: the query is invalid, a search is
+    /// due (not in walk mode), or in MFT mode a search runs and the index load found no rows for it.
     pub fn results_outdated(&self) -> bool {
+        let running = matches!(self.state, SearchState::Running { .. });
         self.filter_error.is_some()
-            || (self.kind() == Some(Kind::Mft) && (self.stale || matches!(self.state, SearchState::Running { .. })))
+            || (self.kind().is_none() && self.stale)
+            || (self.kind() == Some(Kind::Mft) && (self.stale || (running && !self.holds_current_items())))
     }
 
     /// Compares `query` with the last one seen. On a change the search is due, and an open that
@@ -561,6 +593,142 @@ mod tests {
         s.start_search(&query("abc"));
         s.on_event(searched(s.generation, 6, 4), &q);
         assert_eq!(s.results.missing(0..2), [0, 1], "rows of the new view are requested again");
+    }
+
+    /// A search that starts while the index loads, with two rows.
+    fn loading_with_rows() -> (Session, QueryState) {
+        let q = query("a");
+        let mut s = Session::new(1);
+        s.start_search(&q);
+        let items = vec![item(r"C:\b\a2", 1), item(r"C:\a1", 1)];
+        s.on_event(Event::WalkItems { gen: s.generation, items, total: 2 }, &q);
+        (s, q)
+    }
+
+    #[test]
+    fn rows_of_the_index_load_show_and_the_complete_search_replaces_them() {
+        let (mut s, q) = loading_with_rows();
+        assert!(s.kind().is_none() && s.results.shown == 2);
+        assert_eq!(s.activate(&q, Some(1), false, false), Some(1), "a row can open during the load");
+        s.click_row(1, false, false);
+        s.on_event(Event::Ready { scope_id: 1, kind: Kind::Mft, entries: 9, journal_active: true }, &q);
+        assert_eq!(s.results.shown, 2, "the rows stay until the search on the index ends");
+        s.on_event(searched(s.generation, 4, 3), &q);
+        assert_eq!((s.results.shown, s.results.get(0)), (3, None), "the worker sends the rows of the new list");
+        assert_eq!(s.selected, None);
+        assert_eq!(selected_paths(&s), [r"C:\a1"], "the selection is by path");
+        s.on_event(searched(s.generation, 5, 3), &q);
+        assert!(s.selection.is_empty(), "only the change from the load to the index keeps it");
+    }
+
+    #[test]
+    fn select_all_during_the_load_covers_the_complete_list_later() {
+        let (mut s, q) = loading_with_rows();
+        s.toggle_all();
+        s.on_event(Event::Ready { scope_id: 1, kind: Kind::Mft, entries: 9, journal_active: true }, &q);
+        s.outbox.clear();
+        s.on_event(searched(s.generation, 4, 3), &q);
+        assert!(matches!(s.outbox.as_slice(), [Request::Rows { view: 4, indices }] if indices.len() == 3));
+    }
+
+    /// The index is complete, and the search on it runs.
+    fn index_ready(s: &mut Session, q: &QueryState) {
+        s.on_event(Event::Ready { scope_id: 1, kind: Kind::Mft, entries: 9, journal_active: true }, q);
+    }
+
+    #[test]
+    fn select_all_during_the_load_ends_when_the_complete_list_is_too_long_or_empty() {
+        for (shown, limit_message) in [(SORT_LIMIT + 1, true), (0, false)] {
+            let (mut s, q) = loading_with_rows();
+            s.toggle_all();
+            index_ready(&mut s, &q);
+            s.on_event(searched(s.generation, 4, shown), &q);
+            assert!(!s.selection.is_all() && !s.all_selected(), "{shown} rows");
+            assert_eq!(s.message.as_ref().is_some_and(|m| m.text.starts_with("Select all works for")), limit_message, "{shown} rows");
+            s.on_event(rows_event(4, &[(0, r"C:\x")]), &q);
+            assert_eq!(selected_paths(&s), [r"C:\a1", r"C:\b\a2"], "only the old members: {shown} rows");
+        }
+    }
+
+    #[test]
+    fn a_selected_load_row_of_an_older_query_does_not_stay_selected() {
+        let selects: [fn(&mut Session); 2] = [|s| s.click_row(0, false, false), Session::toggle_all];
+        for select in selects {
+            let (mut s, q) = loading_with_rows();
+            index_ready(&mut s, &q);
+            let q2 = query("zzz");
+            s.start_search(&q2);
+            select(&mut s); // the rows of "a" are still on the screen
+            assert!(!s.selection.is_empty());
+            s.on_event(searched(s.generation, 4, 1), &q2);
+            s.on_event(rows_event(4, &[(0, r"C:\zzz")]), &q2);
+            assert!(s.selection.is_empty(), "{:?}", selected_paths(&s));
+        }
+    }
+
+    #[test]
+    fn enter_opens_the_highlighted_load_row_while_the_search_on_the_index_runs() {
+        let (mut s, q) = loading_with_rows();
+        s.launcher_sel = 1;
+        index_ready(&mut s, &q);
+        assert_eq!(s.activate(&q, Some(1), false, true), Some(1), "the row on the screen opens");
+        assert!(s.pending_open.is_none(), "nothing opens later");
+        // A due search, and then a running one for a new query, make the rows old.
+        let q2 = query("ab");
+        s.stale = true;
+        assert_eq!(s.activate(&q2, Some(1), false, false), None);
+        s.start_search(&q2);
+        assert_eq!(s.activate(&q2, Some(1), false, false), None);
+    }
+
+    #[test]
+    fn an_open_without_current_load_rows_waits_for_the_search_on_the_index() {
+        let q = query("a");
+        let mut s = Session::new(1);
+        s.start_search(&q);
+        index_ready(&mut s, &q);
+        assert_eq!(s.activate(&q, None, false, true), None);
+        assert_eq!(s.pending_open, Some(false));
+        s.on_event(searched(s.generation, 4, 1), &q);
+        s.on_event(rows_event(4, &[(0, r"C:\a1")]), &q);
+        assert_eq!(s.take_ready_open(), Some((0, false)));
+
+        // Deferred before the search started. Rows of the load arrive, but it still waits.
+        let mut s = Session::new(1);
+        s.stale = true;
+        assert_eq!(s.activate(&q, None, true, true), None);
+        s.start_search(&q);
+        s.on_event(Event::WalkItems { gen: s.generation, items: vec![item(r"C:\a1", 1)], total: 1 }, &q);
+        index_ready(&mut s, &q);
+        assert_eq!(s.take_ready_open(), None);
+        s.on_event(searched(s.generation, 4, 1), &q);
+        s.on_event(rows_event(4, &[(0, r"C:\a1")]), &q);
+        assert_eq!(s.take_ready_open(), Some((0, true)));
+    }
+
+    #[test]
+    fn a_new_query_during_the_load_moves_the_launcher_cursor_to_the_first_row() {
+        let (mut s, _) = loading_with_rows();
+        s.launcher_sel = 1;
+        s.start_search(&query("ab"));
+        assert_eq!((s.results.shown, s.launcher_sel), (0, 0));
+    }
+
+    #[test]
+    fn a_walk_after_a_failed_load_does_not_repeat_the_rows() {
+        let (mut s, q) = loading_with_rows();
+        s.click_row(1, false, false);
+        s.on_event(Event::Ready { scope_id: 1, kind: Kind::Walk, entries: 0, journal_active: true }, &q);
+        assert!(s.results.shown == 0 && s.selection.is_empty() && s.selected.is_none());
+        s.on_event(Event::WalkItems { gen: s.generation, items: vec![item(r"C:\a1", 1)], total: 1 }, &q);
+        assert_eq!(s.results.shown, 1);
+    }
+
+    #[test]
+    fn a_row_of_an_older_query_does_not_open_during_the_load() {
+        let (mut s, _) = loading_with_rows();
+        s.stale = true;
+        assert_eq!(s.activate(&query("ab"), Some(0), false, false), None);
     }
 
     #[test]

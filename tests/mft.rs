@@ -12,14 +12,25 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use common::{lines, run, TempTree};
-use lsplus::app::EngineChoice;
+use lsplus::app::{build_index_live, EngineChoice};
 use lsplus::cache::{CacheOutcome, LiveIndex};
-use lsplus::index::PathResolver;
+use lsplus::filter::{compile_pattern, is_hidden, Filter};
+use lsplus::index::{attr, PathResolver, Scope};
+use lsplus::live::{Folders, LiveSearch};
+use lsplus::ntfs::meta::{file_id_of_path, FolderSource, OpenByIdSource};
 use lsplus::ntfs::volume::{self, Volume};
+use lsplus::search;
 
 const ELEVATED: &str = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1";
+
+/// Fails at once without elevation. Else a test with a second thread would never end.
+fn require_admin() {
+    assert!(lsplus::ntfs::sys::is_elevated(), "{ELEVATED}");
+}
 
 fn tree() -> TempTree {
     let t = TempTree::new("mft");
@@ -45,6 +56,7 @@ fn both(base: &str, flags: &[&str], pattern: Option<&str>) -> (Vec<String>, Vec<
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn mft_results_match_the_walk() {
+    require_admin();
     let t = tree();
     let base = t.arg();
     let cases: [(&[&str], Option<&str>); 5] = [
@@ -64,6 +76,7 @@ fn mft_results_match_the_walk() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn mft_metadata_matches_the_walk() {
+    require_admin();
     let t = tree();
     let base = t.arg();
     let fields = |engine| -> BTreeSet<(String, Option<u64>, String)> {
@@ -84,6 +97,7 @@ fn mft_metadata_matches_the_walk() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn volume_root_has_many_entries() {
+    require_admin();
     let temp = std::env::temp_dir();
     let root: String = temp.to_string_lossy().chars().take(3).collect();
     let (n, out) = run(EngineChoice::Mft, &["-r", "-a", "--count", &root]);
@@ -94,6 +108,7 @@ fn volume_root_has_many_entries() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn cache_follows_the_journal() {
+    require_admin();
     let t = tree();
     let appdata = TempTree::new("appdata");
     // The test must not touch the real cache. No other test reads LOCALAPPDATA.
@@ -152,6 +167,7 @@ fn cache_follows_the_journal() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn live_index_follows_the_journal() {
+    require_admin();
     let t = tree();
     let appdata = TempTree::new("appdata-live");
     // The test must not touch the real cache. It sets a process-wide variable, like
@@ -209,6 +225,7 @@ fn live_index_follows_the_journal() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn file_that_changes_during_the_scan_is_found() {
+    require_admin();
     use std::io::Write as _;
     use std::sync::atomic::{AtomicBool, Ordering};
     let t = TempTree::new("busy");
@@ -229,4 +246,99 @@ fn file_that_changes_during_the_scan_is_found() {
         n
     });
     assert_eq!(n, 1, "a file written during the scan must be in the results");
+}
+
+#[test]
+#[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
+fn matches_printed_during_the_scan_are_complete_and_not_repeated() {
+    require_admin();
+    let t = tree();
+    let appdata = TempTree::new("appdata-stream");
+    std::env::set_var("LOCALAPPDATA", appdata.path());
+    let base = t.arg();
+    let walk = lines(&run(EngineChoice::Walk, &["-r", "-a", &base]).1, &base);
+    // The first run scans the volume and prints during the scan. The second one uses the cache file.
+    for round in ["scan", "cache file"] {
+        assert_eq!(lines(&run(EngineChoice::Mft, &["-r", "-a", "--cache", &base]).1, &base), walk, "{round}");
+    }
+    let (n, out) = run(EngineChoice::Mft, &["-r", "-a", "--limit", "2", &base]);
+    assert_eq!((n, out.lines().count()), (2, 2));
+    // A sort waits for all matches.
+    let (_, sorted) = run(EngineChoice::Mft, &["-r", "-t", "f", "--sort", "size", &base]);
+    let names: Vec<&str> = sorted.lines().map(|l| l.rsplit('\\').next().unwrap()).collect();
+    assert_eq!(names, ["leaf.rs", "README.md", "main.rs"]);
+    // Each file is one `-l` row, also when a directory has more than one group.
+    let (n, long) = run(EngineChoice::Mft, &["-r", "-a", "-l", "-t", "f", &base]);
+    assert_eq!(n, 4);
+    for name in ["README.md", "main.rs", "leaf.rs", "inside.txt"] {
+        assert_eq!(long.lines().filter(|l| l.ends_with(&format!(" {name}"))).count(), 1, "{name}: {long}");
+    }
+}
+
+#[test]
+#[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
+fn folder_lookups_during_the_scan_agree_with_the_scan() {
+    require_admin();
+    let t = tree();
+    t.file(r"src\deep\lookup-probe.md", 1);
+    let vol = Volume::open(volume::locate(t.path()).unwrap()).unwrap();
+    let root = vol.info().root.clone();
+    let source = OpenByIdSource::new(&root).unwrap();
+    let root_frn = file_id_of_path(Path::new(&root)).unwrap();
+    let matcher = compile_pattern(Some("*.md"), false, false, false).unwrap();
+    let filter = Filter { matcher, max_depth: u32::MAX, include_hidden: true, ..Filter::default() };
+
+    // The same search two times over one scan: with lookups and without them.
+    let mut folders = Folders::new(Some(&source));
+    let mut none = Folders::new(None);
+    let mut with = LiveSearch::new(root_frn, root.as_str());
+    let mut without = LiveSearch::new(root_frn, root.as_str());
+    let mut found: Vec<(u32, String)> = Vec::new();
+    let (mut first_with, mut first_without) = (usize::MAX, usize::MAX);
+    let index = build_index_live(&vol, &mut |index| {
+        with.advance(index, &filter, &mut folders, &mut |i, rel| {
+            first_with = first_with.min(index.len());
+            found.push((i, rel.to_string()));
+            true
+        });
+        without.advance(index, &filter, &mut none, &mut |_, _| {
+            first_without = first_without.min(index.len());
+            false
+        });
+        true
+    })
+    .unwrap();
+    let (asked, spent) = folders.cost();
+    println!("first match after {first_with} entries, without lookups after {first_without}; {asked} lookups in {spent:?}");
+    assert!(first_with <= first_without);
+    let probes: Vec<&str> = found.iter().map(|(_, rel)| rel.as_str()).filter(|rel| rel.contains("lookup-probe.md")).collect();
+    assert!(probes.len() == 1 && probes[0].ends_with(r"\src\deep\lookup-probe.md"), "{probes:?}");
+
+    let mut ids: BTreeSet<u32> = found.iter().map(|(i, _)| *i).collect();
+    assert_eq!(ids.len(), found.len(), "no match comes two times");
+    ids.extend(with.unresolved(&index));
+    let want = search::matches(&index, &filter, Scope::Root, &AtomicBool::new(false)).unwrap();
+    assert!(!want.is_empty() && want.iter().all(|i| ids.contains(i)), "a match is lost");
+
+    // A lookup and the scan must agree on what a folder is and on what is hidden. This takes a
+    // part of the folders, and all junctions and other reparse points.
+    let (mut checked, mut reparse, mut hidden) = (0, 0, 0);
+    for i in (0..index.len() as u32).filter(|&i| index.is_live(i) && index.attrs(i) & attr::DIRECTORY != 0) {
+        let is_reparse = index.attrs(i) & attr::REPARSE_POINT != 0;
+        if i % 200 != 0 && !is_reparse {
+            continue;
+        }
+        // A folder can be deleted, renamed or protected in the meantime.
+        let Some(folder) = source.folder(index.frn(i)).filter(|f| f.name == index.name(i)) else {
+            continue;
+        };
+        assert_eq!(folder.frn, index.frn(i));
+        assert!(folder.attrs & attr::DIRECTORY != 0, "{}", folder.name);
+        assert_eq!(is_hidden(folder.attrs), is_hidden(index.attrs(i)), "{}", folder.name);
+        checked += 1;
+        reparse += usize::from(is_reparse);
+        hidden += usize::from(is_hidden(folder.attrs));
+    }
+    println!("{checked} folders are equal: {reparse} reparse points, {hidden} hidden");
+    assert!(checked > 0);
 }

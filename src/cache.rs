@@ -13,7 +13,7 @@ use anyhow::{anyhow, Context};
 use bincode::Options as _;
 use serde::{Deserialize, Serialize};
 
-use crate::app::build_index;
+use crate::app::{build_index, build_index_live};
 use crate::index::{is_hard_link_change, Index};
 use crate::ntfs::meta::{MetadataSource, OpenByIdSource};
 use crate::ntfs::error::ERROR_JOURNAL_ENTRY_DELETED;
@@ -124,9 +124,10 @@ fn journal_reason(cache: &CacheFile, journal: &JournalInfo) -> Option<String> {
 }
 
 /// Returns a current index: from the cache plus the journal, or from a full scan.
-/// Writes the cache after a full scan or after many journal records.
-pub fn load_or_build(vol: &Volume) -> anyhow::Result<(Index, CacheOutcome, CacheTimes)> {
-    let (live, outcome, times) = LiveIndex::open(vol)?;
+/// Writes the cache after a full scan or after many journal records. `observe` is for
+/// `LiveIndex::open_live`.
+pub fn load_or_build(vol: &Volume, observe: &mut dyn FnMut(&Index)) -> anyhow::Result<(Index, CacheOutcome, CacheTimes)> {
+    let (live, outcome, times) = LiveIndex::open_live(vol, observe)?;
     Ok((live.cache.index, outcome, times))
 }
 
@@ -157,9 +158,20 @@ impl LiveIndex {
     /// Loads the cache and applies the journal, or scans the volume. Writes the cache after a
     /// full scan or after many journal records.
     pub fn open(vol: &Volume) -> anyhow::Result<(Self, CacheOutcome, CacheTimes)> {
+        Self::open_live(vol, &mut |_| {})
+    }
+
+    /// Like `open`. When it scans the volume, `observe` sees the growing index (see
+    /// `app::build_index_live`). It is not called when the cache file is good.
+    pub fn open_live(vol: &Volume, observe: &mut dyn FnMut(&Index)) -> anyhow::Result<(Self, CacheOutcome, CacheTimes)> {
+        // The saved index must be complete, so an observer cannot stop the scan.
+        let mut observe = |index: &Index| {
+            observe(index);
+            true
+        };
         let mut times = CacheTimes::default();
         let Some(journal) = vol.query_journal()? else {
-            let cache = new_cache(vol, 0, 0, build_index(vol)?);
+            let cache = new_cache(vol, 0, 0, build_index_live(vol, &mut observe)?);
             return Ok((Self { cache, path: None, unsaved: 0, needs_rescan: false }, CacheOutcome::Disabled, times));
         };
         let path = cache_path(vol.info().serial)?;
@@ -191,7 +203,7 @@ impl LiveIndex {
             },
         };
 
-        let mut cache = rescan(vol, &journal)?;
+        let mut cache = rescan(vol, &journal, &mut observe)?;
         times.save = compact_and_save(&path, &mut cache);
         Ok((Self { cache, path: Some(path), unsaved: 0, needs_rescan: false }, CacheOutcome::Rebuilt(reason), times))
     }
@@ -244,7 +256,7 @@ impl LiveIndex {
             },
         };
         self.needs_rescan = true;
-        self.cache = rescan(vol, &journal)?;
+        self.cache = rescan(vol, &journal, &mut |_| true)?;
         self.needs_rescan = false;
         compact_and_save(&path, &mut self.cache);
         self.unsaved = 0;
@@ -267,8 +279,8 @@ fn new_cache(vol: &Volume, journal_id: u64, next_usn: i64, index: Index) -> Cach
 }
 
 /// A new cache from a full scan, positioned at the end of `journal` as read before the scan.
-fn rescan(vol: &Volume, journal: &JournalInfo) -> anyhow::Result<CacheFile> {
-    Ok(new_cache(vol, journal.journal_id, journal.next_usn, build_index(vol)?))
+fn rescan(vol: &Volume, journal: &JournalInfo, observe: &mut dyn FnMut(&Index) -> bool) -> anyhow::Result<CacheFile> {
+    Ok(new_cache(vol, journal.journal_id, journal.next_usn, build_index_live(vol, observe)?))
 }
 
 /// Applies the journal from `cache.next_usn`, then links the index. The index is linked also
