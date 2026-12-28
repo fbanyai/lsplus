@@ -25,7 +25,6 @@
 - [ ] Add a settings screen (the hotkey changes only in `gui.json` now).
 - [ ] For the next release: set the new version in `Cargo.toml` and `gui/Cargo.toml`, bring `main` to `dev`, push, then push the tag `v<version>`. The release workflow fails when the tag and the versions are different.
 - [ ] Decide if the CI must pin the Rust toolchain. It installs `stable`, so a new clippy lint can fail a run that passes locally (it did on 2026-12-28: runner 1.101, local 1.100.1). Also move `actions/checkout@v4` to a newer major: GitHub warns that its Node.js 20 is deprecated.
-- [ ] Decide what to do with `docs/logo/logo-ideas.png` (the sheet with the 12 logo ideas, 1.2 MB, not committed): commit it or delete it.
 - [ ] Decide if the release binaries get a code signature (needs a paid certificate).
 - [ ] Check the "Why lsplus" section of `README.md` from time to time. Its statements about Windows Search, WizTree, UltraSearch and Everything were checked on the web on 2026-12-28 and can become false.
 - [ ] Prove that `winresource` `=0.1.34` builds with Rust 1.80 (the CLI crate `rust-version`). Only stable 1.100 and the runner 1.101 built it; the crate states no `rust-version`.
