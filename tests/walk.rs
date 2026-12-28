@@ -207,6 +207,8 @@ fn bare_drive_shows_absolute_paths() {
     let _guard = CWD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let cwd = std::env::current_dir().unwrap();
     std::env::set_current_dir(t.path()).unwrap();
+    // Windows gives the long form of the directory, also when %TEMP% has a short (8.3) name.
+    let here = std::env::current_dir().unwrap();
     let drive: String = t.arg().chars().take(2).collect();
     let cli = Cli::try_parse_from(["lsplus", drive.as_str(), "README"]).unwrap();
     let mut out = Vec::new();
@@ -214,7 +216,7 @@ fn bare_drive_shows_absolute_paths() {
     std::env::set_current_dir(cwd).unwrap();
     assert_eq!(result.unwrap(), 1);
     let line = String::from_utf8(out).unwrap();
-    assert_eq!(line.trim_end(), format!(r"{}\README.md", t.arg()), "C: lists its current directory, with absolute paths");
+    assert_eq!(line.trim_end(), format!(r"{}\README.md", here.display()), "C: lists its current directory, with absolute paths");
 }
 
 #[test]
