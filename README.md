@@ -63,6 +63,13 @@ copy target\release\lsplus.exe C:\Tools\
 
 The binary is one file and needs no runtime.
 
+`build.ps1` builds the release binaries of the CLI and the GUI and copies them to one folder:
+
+```powershell
+.\build.ps1                 # copy to D:\Tools\lsplus
+.\build.ps1 -Dest C:\bin    # copy to a different folder
+```
+
 To install the GUI (`lsplus-gui.exe`) to the same directory:
 
 ```powershell
