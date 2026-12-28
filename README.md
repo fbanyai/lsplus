@@ -287,6 +287,7 @@ Only one GUI runs for each user. A later start shows the window of the first one
 - A bar shows the selection: the number of entries, the files, the folders, the total size and the number of restricted entries. Its buttons are "Move to...", "Delete" and "Clear".
 - The buttons, and the context menu on a selected row, use all selected entries in one Windows operation. The context menu on a row that is not selected uses only that row.
 - "Move to..." asks for a destination folder. Windows asks before it replaces an entry with the same name.
+- A Move is refused when the destination is one of the entries or inside one. It is also refused when an entry and the destination are on the same disk through different paths (for example a local folder and a network share of it), because lsplus cannot compare such paths.
 - "Delete" asks for one confirmation, then sends the entries to the Recycle Bin. Windows warns when an entry cannot go to the Recycle Bin.
 - An entry inside a selected folder is not a separate job: it goes with its folder.
 - Move and Delete skip a name that ends with a dot or a space, a name that is not valid Unicode, and a path longer than 259 characters. The message after the job gives the count of each skip reason. Use Explorer for those entries.
