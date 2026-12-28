@@ -9,13 +9,12 @@
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
 - [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted.
 - [ ] Check by hand: the quick launcher (Ctrl+Alt+Space, also in an elevated process), the tray menu, hide to the tray and show again, the wake-up of a hidden window, the launcher position and focus. Not seen on screen.
-- [ ] Compare the Fluent Mica screens with `docs/gui/fluent-mica.png`: a selected row, the summary bar, a message, the dialogs, the quick launcher and the MFT-mode results. Only one walk-mode results screen was seen. Known differences: the selected-row fill has square ends, and the type tiles show text, not icons.
-- [ ] Check the selection and the batch jobs by hand: click and Shift+click, the summary bar, a batch Move and a batch Delete, a batch with restricted entries (the skip count), a restricted single row (Move and Delete disabled with a hover text).
+- [ ] Compare the Fluent Mica screens with `docs/gui/fluent-mica.png`: a selected row, the summary bar, a message, the dialogs, the quick launcher and the MFT-mode results. Only one walk-mode results screen was seen. Seen in round 3 (walk mode, forced state): selected rows, the selection bar, the launcher, the file type icons. Not seen: hover fill, the resize line and a column drag, a display scale above 100 %, MFT mode, link, `.exe` and `.lnk` icons, the fallback tile.
+- [ ] Check the selection and the batch jobs by hand: click, Ctrl+click, Shift+click, the header box (select all, also in MFT mode with many matches, then a new search at once), the summary bar, a batch Move and a batch Delete, a batch with restricted entries (the skip count), a restricted single row (Move and Delete disabled with a hover text).
 - [ ] Check the single instance by hand: a second start shows the first window (also from the tray) with the new PATH and PATTERN; "Restart as administrator" leaves one window.
 - [ ] Run a Move to a network folder and from a mapped drive against a real share. Only a junction was used in the tests.
 - [ ] Single instance, minor review findings not fixed: two starts at almost the same moment can give two windows; a later start with a bad argument exits without a message in the first window; "Restart as administrator" does not keep a scope from a later start.
 - [ ] Check a damaged Segoe UI font file (valid tag, bad content): `theme.rs` checks only the tag.
-- [ ] Decide if "select all" is necessary. In MFT mode the rows load on demand, so only loaded rows can be selected.
 - [ ] Run `shell_reveal` with unusual names and the UAC-refused message against the real shell.
 - [ ] Check the GUI row actions by hand: double-click on the Path column, "Open folder", "Search in this folder", "Move to..." and "Delete" (walk mode and MFT mode; the row must go away after the operation).
 - [ ] Check Delete on a drive with no Recycle Bin (network or removable): Windows must warn before a permanent delete. Not tested, because the test deletes for real.
@@ -45,6 +44,13 @@
 - GUI row actions: see "Move and delete" in `docs/design.md`. User decision: Delete goes to the Recycle Bin only, after a confirmation. The rule "never write to the scanned volume" now has this one exception (`CLAUDE.md`).
 - Review: the refuter failed the first round. Blocker: a name that ends with a dot or a space made the shell act on a different entry. Major: the context menu used the row index of the click, not the entry that the menu opened on. Minor: U+FFFD display paths, and no journal refresh inside 2 s. All fixed; the second round passed.
 - `lsplus --gui [PATH] [PATTERN]`: starts `lsplus-gui.exe` from the folder of `lsplus.exe`. The first version used `Command` and failed the refuter two times (a pipe reader waited for the GUI). The user picked the `ShellExecuteW` start (`sys::start_program`); that version passed. See "`lsplus --gui`" in `docs/design.md`.
+
+### 2026-12-28 (3) - Click rules, select all, file type icons, visual corrections
+
+- User requests after a test of the release build: a click selects one row and Ctrl+click toggles; row texts not selectable; closer to the reference image and correct vertical alignment; select and clear all; Program Files not restricted; file type icons in place of the badge. The user confirmed that a double-click (not a single click) opens a file.
+- Defaults that the orchestrator picked: Shift+click replaces the selection and Ctrl+Shift+click adds; the select-all control is a box in the Name header, with the 100,000 limit of the sorts; the "Search" button is gone (not in the reference) and the magnifier starts a search; a `gui.json` with the first default restricted list moves to the new defaults.
+- `8e9cc9a` click rules, select all, labels, Program Files. The icons and the visual work came from one builder with screenshots (isolated `LOCALAPPDATA`).
+- Review: round 1 failed. Major: a double-click on a bottom row hit the new selection bar (also "Delete"; the confirmation still protected the files); a new search waited for all queued select-all parts; the selection bar cost 144 ms a frame with 100,000 members. Minor: the box said "all" past the limit in walk mode; `type_icon` read the file for a full path; no limit on icon types; no mouse way to start a walk search. All fixed. See "Select all", "Selection bar" and "File type icons" in `docs/design.md`.
 
 ### 2026-12-28 (2) - Single instance, multi-select with batch jobs, restricted paths, Fluent Mica theme
 

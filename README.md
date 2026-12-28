@@ -283,8 +283,11 @@ Only one GUI runs for each user. A later start shows the window of the first one
 
 ### Selection, Move and Delete
 
-- A click on any part of a row selects it or removes it from the selection. Shift+click adds the rows from the last clicked row to this one. A new search or a new scope clears the selection.
-- A bar shows the selection: the number of entries, the files, the folders, the total size and the number of restricted entries. Its buttons are "Move to...", "Delete" and "Clear".
+- A click on any part of a row selects only that row. Ctrl+click adds a row to the selection or removes it. Shift+click selects the rows from the last clicked row to this one, and Ctrl+Shift+click keeps the other selected rows. A new search or a new scope clears the selection.
+- The box in the Name header selects all rows, or clears the selection when all rows are selected. It works for 100,000 matches or fewer.
+- Each row shows the Windows icon of its file type. The texts in a row are not selectable.
+- In walk mode, Enter or a click on the magnifier in the search field starts the search.
+- A bar above the status line shows the selection: the number of entries, the files, the folders, the total size and the number of restricted entries. Its buttons are "Move to...", "Delete" and "Clear".
 - The buttons, and the context menu on a selected row, use all selected entries in one Windows operation. The context menu on a row that is not selected uses only that row.
 - "Move to..." asks for a destination folder. Windows asks before it replaces an entry with the same name.
 - A Move is refused when the destination is one of the entries or inside one. It is also refused when an entry and the destination are on the same disk through different paths (for example a local folder and a network share of it), because lsplus cannot compare such paths.
