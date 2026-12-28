@@ -38,7 +38,7 @@ const FLAG_DEAD: u8 = 1;
 const FLAG_ROOT: u8 = 2;
 const DENSE_SLACK: u64 = 1 << 20;
 /// Longest parent chain that lsplus follows. Longer chains are cycles or corrupt.
-const MAX_CHAIN: usize = 16_384;
+pub(crate) const MAX_CHAIN: usize = 16_384;
 
 /// The MFT record number (low 48 bits) of a file reference number.
 pub fn record_number(frn: u64) -> u64 {
@@ -299,6 +299,21 @@ impl Index {
                 self.flags[i] &= !FLAG_ROOT;
             }
         }
+    }
+
+    /// Adds one new entry to the record map, so that `find` works before `link`.
+    pub(crate) fn map_entry(&mut self, i: u32) {
+        self.records.insert(record_number(self.frn(i)), i);
+    }
+
+    /// `true` when an entry has this MFT record number, with any sequence number.
+    pub(crate) fn has_record(&self, record: u64) -> bool {
+        self.records.get(record).is_some()
+    }
+
+    /// The parent as the record names it. It is not checked, unlike `parent`.
+    pub(crate) fn parent_frn(&self, i: u32) -> u64 {
+        self.parent[i as usize]
     }
 
     fn resolve_parent(&self, i: usize) -> u32 {

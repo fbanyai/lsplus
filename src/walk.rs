@@ -2,11 +2,13 @@
 //!
 //! The walk does not follow reparse points (junctions, symbolic links), so it cannot loop.
 
+use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::filter::{is_hidden, Filter};
 use crate::index::attr;
@@ -33,6 +35,9 @@ struct Shared<'a> {
     scanned: AtomicU64,
     unreadable: Mutex<Vec<NtfsError>>,
 }
+
+/// Without a new match for this time, the sink is told to send on what it holds.
+const IDLE_AFTER: Duration = Duration::from_millis(100);
 
 type SubDir = (Vec<u16>, String);
 
@@ -114,6 +119,31 @@ fn spawn_dir<'s>(scope: &rayon::Scope<'s>, shared: &'s Shared<'s>, dir: Vec<u16>
     });
 }
 
+/// Feeds the batches of the workers to `sink` until all workers end or the sink wants no more.
+fn receive<S: ItemSink>(rx: &Receiver<Vec<Item>>, sink: &mut S) -> io::Result<()> {
+    loop {
+        let batch = match rx.recv_timeout(IDLE_AFTER) {
+            Ok(batch) => batch,
+            Err(RecvTimeoutError::Timeout) => {
+                sink.idle()?;
+                if !sink.wants_more() {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        for item in batch {
+            if !sink.wants_more() {
+                return Ok(());
+            }
+            sink.push(item)?;
+        }
+        // One batch is one complete directory: print its `-l` group now.
+        sink.end_group()?;
+    }
+}
+
 /// Walks `root` (an absolute path, `\\?\` form allowed) and pushes matches to `sink`.
 ///
 /// The entries of `root` come first, in directory order. The subdirectories are read in
@@ -144,7 +174,6 @@ pub fn walk<S: ItemSink>(root: &Path, display_base: &str, filter: &Filter, sink:
 
     if !subdirs.is_empty() && sink.wants_more() {
         let (tx, rx) = mpsc::channel::<Vec<Item>>();
-        let mut result = Ok(());
         let shared_ref = &shared;
         std::thread::scope(|s| {
             s.spawn(move || {
@@ -154,28 +183,55 @@ pub fn walk<S: ItemSink>(root: &Path, display_base: &str, filter: &Filter, sink:
                     }
                 });
             });
-            'recv: for batch in rx {
-                for item in batch {
-                    if !sink.wants_more() {
-                        break 'recv;
-                    }
-                    if let Err(e) = sink.push(item) {
-                        result = Err(e);
-                        break 'recv;
-                    }
-                }
-                // One batch is one complete directory: print its `-l` group now.
-                if let Err(e) = sink.end_group() {
-                    result = Err(e);
-                    break 'recv;
-                }
-            }
-            // `rx` is dropped here: workers see a closed channel and the stop flag, and end.
+            let result = receive(&rx, sink);
+            // The workers see the closed channel and the stop flag, and end.
+            drop(rx);
             shared.stop.store(true, Ordering::Relaxed);
-        });
-        result?;
+            result
+        })?;
     }
 
     let unreadable = shared.unreadable.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(WalkOutcome { scanned: shared.scanned.load(Ordering::Relaxed), unreadable })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reports each call to the test thread. It wants no more after `idle_max` idle calls.
+    struct Probe {
+        calls: Sender<&'static str>,
+        idle: usize,
+        idle_max: usize,
+    }
+
+    impl ItemSink for Probe {
+        fn wants_more(&self) -> bool {
+            self.idle < self.idle_max
+        }
+        fn push(&mut self, _: Item) -> io::Result<()> {
+            let _ = self.calls.send("push");
+            Ok(())
+        }
+        fn end_group(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn idle(&mut self) -> io::Result<()> {
+            self.idle += 1;
+            let _ = self.calls.send("idle");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_slow_walk_tells_the_sink_that_it_is_idle_and_sees_a_cancel() {
+        let (tx, rx) = mpsc::channel();
+        let (calls, seen) = mpsc::channel();
+        tx.send(vec![Item::new("a".into(), 0, None)]).unwrap();
+        // `tx` stays open, like a worker in a slow directory. Without the idle check, this hangs.
+        receive(&rx, &mut Probe { calls, idle: 0, idle_max: 2 }).unwrap();
+        assert_eq!(seen.iter().collect::<Vec<_>>(), ["push", "idle", "idle"]);
+        drop(tx);
+    }
 }

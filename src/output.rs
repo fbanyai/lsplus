@@ -1,6 +1,7 @@
 //! Output formats, sorting and the result sink.
 
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 use owo_colors::{OwoColorize, Style};
@@ -337,6 +338,9 @@ pub fn group_key(item: &Item) -> (String, String) {
     (dir.to_lowercase().replace(['\\', '/'], "\u{1}"), dir.to_string())
 }
 
+/// Longest time that a pipe or a file waits for matches that are already found.
+const FLUSH_EVERY: Duration = Duration::from_millis(100);
+
 /// Receives results: streams them, or buffers them to sort, and applies `--limit` and `--count`.
 ///
 /// With `-l`, the sink groups adjacent items of the same directory and prints each group
@@ -354,6 +358,9 @@ pub struct Sink<W: Write> {
     group: Vec<Item>,
     groups_printed: u64,
     live: bool,
+    last_flush: Instant,
+    /// Printed output can still be in the buffer.
+    unflushed: bool,
 }
 
 impl<W: Write> Sink<W> {
@@ -372,6 +379,8 @@ impl<W: Write> Sink<W> {
             group: Vec::new(),
             groups_printed: 0,
             live: false,
+            last_flush: Instant::now(),
+            unflushed: false,
         }
     }
 
@@ -382,6 +391,7 @@ impl<W: Write> Sink<W> {
     }
 
     /// Flushes after each line or group, so that a terminal shows results as they are found.
+    /// Without this, the output is flushed when `FLUSH_EVERY` has passed since the last flush.
     pub fn with_live_flush(mut self, live: bool) -> Self {
         self.live = live;
         self
@@ -400,12 +410,27 @@ impl<W: Write> Sink<W> {
         !self.count_only && ordered && (!self.grouped || self.limit.is_some())
     }
 
+    /// Number of matches so far. It stays 0 while the results are buffered for a sort.
+    pub fn matches(&self) -> u64 {
+        self.matches
+    }
+
     fn live_flush(&mut self) -> io::Result<()> {
-        if self.live {
-            self.printer.flush()
-        } else {
-            Ok(())
+        self.unflushed = true;
+        if self.live || self.last_flush.elapsed() >= FLUSH_EVERY {
+            self.idle()?;
         }
+        Ok(())
+    }
+
+    /// Sends the printed output on. Engines call this when no match arrives for some time.
+    pub fn idle(&mut self) -> io::Result<()> {
+        if self.unflushed {
+            self.printer.flush()?;
+            self.unflushed = false;
+            self.last_flush = Instant::now();
+        }
+        Ok(())
     }
 
     /// Prints the current `-l` group. Engines call this when a directory is complete.
@@ -501,6 +526,10 @@ pub trait ItemSink {
     fn push(&mut self, item: Item) -> io::Result<()>;
     /// Called when one directory is complete.
     fn end_group(&mut self) -> io::Result<()>;
+    /// Called when no match arrives for some time: a sink that holds matches back sends them on.
+    fn idle(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 impl<W: Write> ItemSink for Sink<W> {
@@ -514,6 +543,10 @@ impl<W: Write> ItemSink for Sink<W> {
 
     fn end_group(&mut self) -> io::Result<()> {
         Sink::end_group(self)
+    }
+
+    fn idle(&mut self) -> io::Result<()> {
+        Sink::idle(self)
     }
 }
 
@@ -546,6 +579,37 @@ mod tests {
         assert_eq!(join_display(r"C:\", "x"), r"C:\x");
         assert_eq!(join_display("C:", "x"), "C:x");
         assert_eq!(join_display("src/", "x"), "src/x");
+    }
+
+    /// Counts the flushes, like a pipe behind a buffer.
+    struct FlushCount<'a>(&'a std::cell::Cell<usize>);
+
+    impl Write for FlushCount<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_pipe_gets_its_matches_after_a_short_time_or_when_the_engine_is_idle() {
+        let flushes = std::cell::Cell::new(0);
+        let printer = Printer::new(FlushCount(&flushes), Format::Plain, false, false);
+        let mut sink = Sink::new(printer, None, false, None, false);
+        sink.idle().unwrap();
+        assert_eq!(flushes.get(), 0, "nothing waits");
+        sink.last_flush = Instant::now() + Duration::from_secs(60);
+        sink.push(item("a", 0, 1, 0)).unwrap();
+        assert_eq!(flushes.get(), 0, "not one flush for each line");
+        sink.idle().unwrap();
+        sink.idle().unwrap();
+        assert_eq!(flushes.get(), 1);
+        sink.last_flush = Instant::now().checked_sub(FLUSH_EVERY).unwrap();
+        sink.push(item("b", 0, 1, 0)).unwrap();
+        assert_eq!(flushes.get(), 2, "the time has passed");
     }
 
     #[test]

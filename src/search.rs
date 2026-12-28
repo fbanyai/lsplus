@@ -16,11 +16,14 @@ pub fn name_candidates(index: &Index, filter: &Filter) -> Vec<u32> {
     // The name checks need no shared state, so they run in parallel. `collect` keeps the order.
     (0..index.len() as u32)
         .into_par_iter()
-        .filter(|&i| {
-            let name = index.name(i);
-            index.is_live(i) && filter.match_attrs(index.attrs(i)) && filter.match_ext(name) && filter.match_name(name)
-        })
+        .filter(|&i| is_candidate(index, filter, i))
         .collect()
+}
+
+/// `true` when entry `i` is live and passes the attribute, extension and name checks.
+pub(crate) fn is_candidate(index: &Index, filter: &Filter, i: u32) -> bool {
+    let name = index.name(i);
+    index.is_live(i) && filter.match_attrs(index.attrs(i)) && filter.match_ext(name) && filter.match_name(name)
 }
 
 /// The entries below `scope` that match `filter`, in index order. This does not check size or
@@ -34,7 +37,7 @@ pub fn matches(index: &Index, filter: &Filter, scope: Scope, cancel: &AtomicBool
 
 /// The scope, depth and full path checks on `candidates`. `cancelled` is called every
 /// `CANCEL_CHECK_EVERY` entries.
-fn scan(index: &Index, filter: &Filter, scope: Scope, candidates: Vec<u32>, cancelled: impl Fn() -> bool) -> Option<Vec<u32>> {
+pub(crate) fn scan(index: &Index, filter: &Filter, scope: Scope, candidates: Vec<u32>, cancelled: impl Fn() -> bool) -> Option<Vec<u32>> {
     let mut scope_filter = ScopeFilter::new(index, scope, filter.include_hidden);
     let mut resolver = PathResolver::new(index);
     let mut path = String::new();

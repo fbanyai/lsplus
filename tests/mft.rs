@@ -230,3 +230,29 @@ fn file_that_changes_during_the_scan_is_found() {
     });
     assert_eq!(n, 1, "a file written during the scan must be in the results");
 }
+
+#[test]
+#[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
+fn matches_printed_during_the_scan_are_complete_and_not_repeated() {
+    let t = tree();
+    let appdata = TempTree::new("appdata-stream");
+    std::env::set_var("LOCALAPPDATA", appdata.path());
+    let base = t.arg();
+    let walk = lines(&run(EngineChoice::Walk, &["-r", "-a", &base]).1, &base);
+    // The first run scans the volume and prints during the scan. The second one uses the cache file.
+    for round in ["scan", "cache file"] {
+        assert_eq!(lines(&run(EngineChoice::Mft, &["-r", "-a", "--cache", &base]).1, &base), walk, "{round}");
+    }
+    let (n, out) = run(EngineChoice::Mft, &["-r", "-a", "--limit", "2", &base]);
+    assert_eq!((n, out.lines().count()), (2, 2));
+    // A sort waits for all matches.
+    let (_, sorted) = run(EngineChoice::Mft, &["-r", "-t", "f", "--sort", "size", &base]);
+    let names: Vec<&str> = sorted.lines().map(|l| l.rsplit('\\').next().unwrap()).collect();
+    assert_eq!(names, ["leaf.rs", "README.md", "main.rs"]);
+    // Each file is one `-l` row, also when a directory has more than one group.
+    let (n, long) = run(EngineChoice::Mft, &["-r", "-a", "-l", "-t", "f", &base]);
+    assert_eq!(n, 4);
+    for name in ["README.md", "main.rs", "leaf.rs", "inside.txt"] {
+        assert_eq!(long.lines().filter(|l| l.ends_with(&format!(" {name}"))).count(), 1, "{name}: {long}");
+    }
+}

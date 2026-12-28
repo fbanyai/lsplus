@@ -10,7 +10,8 @@ use rayon::prelude::*;
 use crate::cache::{self, CacheOutcome};
 use crate::cli::{split_dir_pattern, Cli, ColorChoice};
 use crate::filter::{compile_pattern, now_filetime, parse_exts, parse_time, Filter};
-use crate::index::{record_number, Index, PathResolver, Scope, ScopeFilter, ROOT_RECORD};
+use crate::index::{Index, PathResolver, Scope, ScopeFilter};
+use crate::live::LiveSearch;
 use crate::ntfs::error::ERROR_ACCESS_DENIED;
 use crate::ntfs::meta::{file_id_of_path, FileMeta, MetadataSource, OpenByIdSource};
 use crate::ntfs::sys;
@@ -30,6 +31,13 @@ pub enum EngineChoice {
 
 /// Number of entries whose metadata is fetched in one parallel batch.
 const META_BATCH: usize = 2_048;
+
+/// The observer of a volume scan runs after this many new entries.
+const OBSERVE_EVERY: usize = 8_192;
+
+/// During a volume scan, `-l` matches are held for this time and then printed in groups.
+/// A longer time splits a directory into fewer groups.
+const GROUP_EVERY: Duration = Duration::from_millis(500);
 
 struct Options {
     path: PathBuf,
@@ -53,6 +61,13 @@ impl Options {
         self.filter.needs_meta()
             || (!self.count && self.format.needs_meta())
             || (!self.count && self.sort.is_some_and(SortKey::needs_meta))
+    }
+
+    /// `true` when matches can print during the volume scan. A count and a sort need all of them.
+    /// `-l` of one directory has no group headers, so its parts would look like separate listings.
+    fn streams(&self) -> bool {
+        let one_listing = self.format == Format::Long && self.filter.max_depth <= 1;
+        !self.count && self.sort.is_none() && !self.reverse && !one_listing
     }
 }
 
@@ -200,13 +215,14 @@ pub fn run<W: Write>(cli: &Cli, engine: EngineChoice, out: W, stdout_is_terminal
     let mut use_walk = !want_mft;
     if want_mft {
         let t = Instant::now();
-        match prepare_mft(&abs, &opts, &mut stats) {
+        match prepare_mft(&abs, &opts, &mut sink, &mut stats) {
             Ok(prepared) => {
-                let t = stats.phase("index", t);
-                search_mft(&prepared, &opts, &mut sink, &mut stats)?;
+                let t = stats.phase(if prepared.rest.is_some() { "index and search" } else { "index" }, t);
+                search_mft(prepared, &opts, &mut sink, &mut stats)?;
                 stats.phase("search", t);
             }
-            Err(e) if engine == EngineChoice::Auto && !opts.require_mft => {
+            // After the first match is out, the walk would print it a second time.
+            Err(e) if engine == EngineChoice::Auto && !opts.require_mft && sink.matches() == 0 => {
                 eprintln!("lsplus: using the directory walk, not the MFT: {}", fallback_reason(&e));
                 use_walk = true;
             }
@@ -258,13 +274,96 @@ struct Prepared {
     scope: Scope,
     meta: Option<OpenByIdSource>,
     root: String,
+    /// What is left to do when the search ran during the scan. `None`: the whole index.
+    rest: Option<Rest>,
 }
 
-fn prepare_mft(abs: &Path, opts: &Options, stats: &mut Stats) -> anyhow::Result<Prepared> {
+/// The matches that a search during the scan did not print.
+struct Rest {
+    /// Entries that only the complete index can place.
+    candidates: Vec<u32>,
+    /// `-l` matches of the last `GROUP_EVERY`.
+    held: Vec<(Item, u64)>,
+}
+
+/// Prints matches while the volume scan runs.
+struct LiveFeed<'a, W: Write> {
+    opts: &'a Options,
+    search: LiveSearch,
+    meta: Option<&'a dyn MetadataSource>,
+    sink: &'a mut Sink<W>,
+    pending: Vec<(Item, u64)>,
+    held: Vec<(Item, u64)>,
+    last_group: Instant,
+    meta_time: Duration,
+    /// The scan ran. A good cache file needs no scan.
+    ran: bool,
+    error: Option<io::Error>,
+}
+
+impl<W: Write> LiveFeed<'_, W> {
+    /// Handles the entries that are new in `index`. Returns `false` when the scan can stop.
+    fn observe(&mut self, index: &Index) -> bool {
+        self.ran = true;
+        if self.error.is_none() && self.sink.wants_more() {
+            self.error = self.step(index).err();
+        }
+        self.error.is_none() && self.sink.wants_more()
+    }
+
+    fn step(&mut self, index: &Index) -> io::Result<()> {
+        let Self { opts, search, meta, sink, pending, held, meta_time, .. } = self;
+        let mut result = Ok(());
+        search.advance(index, &opts.filter, &mut |i, rel| {
+            let entry = (Item::new(join_display(&opts.display_base, rel), index.attrs(i), None), index.frn(i));
+            if sink.grouped() {
+                held.push(entry);
+                return true;
+            }
+            match feed(entry, *meta, pending, &opts.filter, sink) {
+                Ok(spent) => *meta_time += spent,
+                Err(e) => result = Err(e),
+            }
+            result.is_ok() && sink.wants_more()
+        });
+        result?;
+        if !held.is_empty() && self.last_group.elapsed() >= GROUP_EVERY {
+            let held = std::mem::take(held);
+            *meta_time += feed_grouped(held, *meta, pending, &opts.filter, sink)?;
+            self.last_group = Instant::now();
+        }
+        if let Some(src) = *meta {
+            *meta_time += flush_pending(pending, src, &opts.filter, sink)?;
+        }
+        if sink.grouped() {
+            sink.end_group()?;
+        }
+        sink.idle()
+    }
+}
+
+fn prepare_mft<W: Write>(abs: &Path, opts: &Options, sink: &mut Sink<W>, stats: &mut Stats) -> anyhow::Result<Prepared> {
     let info = volume::locate(abs)?;
     let vol = Volume::open(info)?;
+    let frn = file_id_of_path(abs)?;
+    let meta = if opts.needs_meta() { Some(OpenByIdSource::new(&vol.info().root)?) } else { None };
+    let mut live = LiveFeed {
+        opts,
+        search: LiveSearch::new(frn, strip_verbatim(&abs.to_string_lossy())),
+        meta: meta.as_ref().map(|m| m as &dyn MetadataSource),
+        sink,
+        pending: Vec::new(),
+        held: Vec::new(),
+        last_group: Instant::now(),
+        meta_time: Duration::ZERO,
+        ran: false,
+        error: None,
+    };
+    let mut observe = |index: &Index| !opts.streams() || live.observe(index);
     let index = if opts.cache {
-        let (index, outcome, times) = cache::load_or_build(&vol)?;
+        let (index, outcome, times) = cache::load_or_build(&vol, &mut |index| {
+            observe(index);
+        })?;
         stats.notes.push(match outcome {
             CacheOutcome::Loaded { applied, saved } => format!(
                 "cache: loaded in {:.1?}, {applied} journal records in {:.1?}{}",
@@ -277,21 +376,29 @@ fn prepare_mft(abs: &Path, opts: &Options, stats: &mut Stats) -> anyhow::Result<
         });
         index
     } else {
-        build_index(&vol)?
+        build_index_live(&vol, &mut observe)?
     };
-    let frn = file_id_of_path(abs)?;
-    let scope = if record_number(frn) == ROOT_RECORD {
-        Scope::Root
-    } else {
-        index
-            .scope_for(frn)
-            .ok_or_else(|| anyhow!("{} is not in the volume index", strip_verbatim(&abs.to_string_lossy())))?
+    if let Some(e) = live.error {
+        return Err(e.into());
+    }
+    let limit_reached = live.ran && !live.sink.wants_more();
+    let rest = live.ran.then(|| Rest {
+        candidates: if limit_reached { Vec::new() } else { live.search.unresolved(&index) },
+        held: live.held,
+    });
+    if live.ran && meta.is_some() {
+        stats.phases.push(("metadata during the scan", live.meta_time));
+    }
+    let scope = match index.scope_for(frn) {
+        Some(scope) => scope,
+        // The scan stopped early, maybe before the record of PATH. Nothing is left to search.
+        None if limit_reached => Scope::Root,
+        None => bail!("{} is not in the volume index", strip_verbatim(&abs.to_string_lossy())),
     };
-    let meta = if opts.needs_meta() { Some(OpenByIdSource::new(&vol.info().root)?) } else { None };
     let root = vol.info().root.clone();
     stats.engine = format!("mft ({root})");
     stats.scanned = index.live_count() as u64;
-    Ok(Prepared { index, scope, meta, root })
+    Ok(Prepared { index, scope, meta, root, rest })
 }
 
 /// Enumerates the whole volume into a linked index.
@@ -299,11 +406,24 @@ fn prepare_mft(abs: &Path, opts: &Options, stats: &mut Stats) -> anyhow::Result<
 /// `HighUsn` is `i64::MAX`: a cut-off at the journal's next USN would drop every entry that
 /// changes while the scan runs. The cache replays from an earlier USN, which is idempotent.
 pub fn build_index(vol: &Volume) -> anyhow::Result<Index> {
+    build_index_live(vol, &mut |_| true)
+}
+
+/// Like `build_index`. `observe` sees the growing index after each `OBSERVE_EVERY` new entries
+/// and once at the end. The index is not linked at that time. `observe` returns `false` to stop
+/// the scan; the index then holds only the entries so far.
+pub fn build_index_live(vol: &Volume, observe: &mut dyn FnMut(&Index) -> bool) -> anyhow::Result<Index> {
     let high_usn = i64::MAX;
     let mut index = Index::with_capacity(vol.info().root.clone(), 1 << 16);
     let mut push_err = None;
+    let mut stopped = false;
     vol.enum_records(high_usn, |rec| match index.push_record(rec) {
-        Ok(_) => true,
+        Ok(None) => true,
+        Ok(Some(i)) => {
+            index.map_entry(i);
+            stopped = index.len() % OBSERVE_EVERY == 0 && !observe(&index);
+            !stopped
+        }
         Err(e) => {
             push_err = Some(e);
             false
@@ -312,11 +432,18 @@ pub fn build_index(vol: &Volume) -> anyhow::Result<Index> {
     if let Some(e) = push_err {
         return Err(anyhow!(e).context(format!("cannot index {}", vol.info().root)));
     }
+    if !stopped {
+        observe(&index);
+    }
     index.link();
     Ok(index)
 }
 
-fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats: &mut Stats) -> io::Result<()> {
+fn search_mft<W: Write>(mut p: Prepared, opts: &Options, sink: &mut Sink<W>, stats: &mut Stats) -> io::Result<()> {
+    let (candidates, mut collected) = match p.rest.take() {
+        Some(rest) => (rest.candidates, rest.held),
+        None => (search::name_candidates(&p.index, &opts.filter), Vec::new()),
+    };
     let index = &p.index;
     let filter = &opts.filter;
     let mut resolver = PathResolver::new(index);
@@ -331,9 +458,8 @@ fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats:
     let mut meta_time = Duration::ZERO;
     // `-l` groups need all matches of a directory together, so they are sorted first.
     let grouped = sink.grouped();
-    let mut collected: Vec<(Item, u64)> = Vec::new();
 
-    for i in search::name_candidates(index, filter) {
+    for i in candidates {
         if !sink.wants_more() {
             break;
         }
@@ -359,20 +485,27 @@ fn search_mft<W: Write>(p: &Prepared, opts: &Options, sink: &mut Sink<W>, stats:
         meta_time += feed(entry, meta_src, &mut pending, filter, sink)?;
     }
     if grouped {
-        // `ls -lR` order: each directory before its subdirectories (see `group_key`).
-        collected.sort_by_cached_key(|(it, _)| (group_key(it), it.name().to_lowercase()));
-        for entry in collected {
-            if !sink.wants_more() {
-                break;
-            }
-            meta_time += feed(entry, meta_src, &mut pending, filter, sink)?;
-        }
+        meta_time += feed_grouped(collected, meta_src, &mut pending, filter, sink)?;
     }
     if let Some(src) = meta_src {
         meta_time += flush_pending(&mut pending, src, filter, sink)?;
         stats.phases.push(("metadata", meta_time));
     }
     Ok(())
+}
+
+/// Sends `-l` matches on in `ls -lR` order: each directory before its subdirectories (see
+/// `group_key`).
+fn feed_grouped<W: Write>(mut entries: Vec<(Item, u64)>, meta_src: Option<&dyn MetadataSource>, pending: &mut Vec<(Item, u64)>, filter: &Filter, sink: &mut Sink<W>) -> io::Result<Duration> {
+    entries.sort_by_cached_key(|(it, _)| (group_key(it), it.name().to_lowercase()));
+    let mut spent = Duration::ZERO;
+    for entry in entries {
+        if !sink.wants_more() {
+            break;
+        }
+        spent += feed(entry, meta_src, pending, filter, sink)?;
+    }
+    Ok(spent)
 }
 
 /// Sends one match on: to the metadata batch when the output needs metadata, else to the sink.
@@ -407,4 +540,134 @@ fn flush_pending<W: Write>(pending: &mut Vec<(Item, u64)>, src: &dyn MetadataSou
         }
     }
     Ok(spent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::attr;
+    use clap::Parser;
+
+    const ROOT: u64 = (5 << 48) | 5;
+
+    fn frn(rec: u64) -> u64 {
+        (1 << 48) | rec
+    }
+
+    struct NoMeta;
+
+    impl MetadataSource for NoMeta {
+        fn fetch(&self, _: u64) -> Option<FileMeta> {
+            Some(FileMeta { size: 7, mtime: 0 })
+        }
+    }
+
+    fn options(args: &[&str]) -> Options {
+        let cli = Cli::try_parse_from(["lsplus", "-r"].iter().chain(args).chain(&[r"C:\", "txt"])).unwrap();
+        resolve(&cli, false).unwrap()
+    }
+
+    fn sink<'a>(opts: &Options, out: &'a mut Vec<u8>) -> Sink<&'a mut Vec<u8>> {
+        Sink::new(Printer::new(out, opts.format, false, false), opts.sort, opts.reverse, opts.limit, opts.count).with_headers(true)
+    }
+
+    fn feed_of<'a, W: Write>(opts: &'a Options, sink: &'a mut Sink<W>, meta: Option<&'a dyn MetadataSource>) -> LiveFeed<'a, W> {
+        LiveFeed {
+            opts,
+            search: LiveSearch::new(ROOT, r"C:\"),
+            meta,
+            sink,
+            pending: Vec::new(),
+            held: Vec::new(),
+            last_group: Instant::now(),
+            meta_time: Duration::ZERO,
+            ran: false,
+            error: None,
+        }
+    }
+
+    fn add(index: &mut Index, rec: u64, parent: u64, attrs: u32, name: &str) {
+        let i = index.push(frn(rec), parent, attrs, name).unwrap();
+        index.map_entry(i);
+    }
+
+    #[test]
+    fn a_count_and_a_sort_do_not_stream() {
+        assert!(options(&[]).streams() && options(&["-l"]).streams() && options(&["--limit", "3"]).streams());
+        for args in [&["--count"][..], &["--sort", "name"], &["--reverse"], &["-l", "--sort", "size"]] {
+            assert!(!options(args).streams(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn long_format_of_one_directory_waits_for_the_end_of_the_scan() {
+        let streams = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["lsplus", "--require-mft"].iter().chain(args).chain(&[r"C:\", "txt"])).unwrap();
+            resolve(&cli, false).unwrap().streams()
+        };
+        assert!(!streams(&["-l"]) && !streams(&["-l", "--max-depth", "1"]), "no headers separate the parts");
+        assert!(streams(&["-l", "-r"]) && streams(&["-l", "--max-depth", "2"]) && streams(&[]));
+    }
+
+    #[test]
+    fn matches_with_metadata_go_out_at_each_look_and_the_limit_stops_the_scan() {
+        let opts = options(&["--csv", "--limit", "2"]);
+        let mut out = Vec::new();
+        let mut sink = sink(&opts, &mut out);
+        let mut live = feed_of(&opts, &mut sink, Some(&NoMeta));
+        let mut index = Index::new(r"C:\");
+        add(&mut index, 10, ROOT, attr::ARCHIVE, "a.txt");
+        assert!(live.observe(&index));
+        assert_eq!((live.sink.matches(), live.pending.len()), (1, 0), "no match waits for a full metadata batch");
+        add(&mut index, 11, ROOT, attr::ARCHIVE, "b.txt");
+        add(&mut index, 12, ROOT, attr::ARCHIVE, "c.txt");
+        assert!(!live.observe(&index), "the limit is reached");
+        sink.finish().unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("a.txt") && text.contains("b.txt") && !text.contains("c.txt"), "{text}");
+    }
+
+    #[test]
+    fn long_format_holds_matches_and_then_prints_whole_groups() {
+        let opts = options(&["-l"]);
+        let mut out = Vec::new();
+        let mut sink = sink(&opts, &mut out);
+        let mut live = feed_of(&opts, &mut sink, Some(&NoMeta));
+        let mut index = Index::new(r"C:\");
+        add(&mut index, 9, ROOT, attr::DIRECTORY, "dir");
+        add(&mut index, 10, frn(9), attr::ARCHIVE, "b.txt");
+        add(&mut index, 11, ROOT, attr::ARCHIVE, "top.txt");
+        assert!(live.observe(&index));
+        assert_eq!((live.held.len(), live.sink.matches()), (2, 0), "too early for a group");
+        add(&mut index, 12, frn(9), attr::ARCHIVE, "a.txt");
+        live.last_group = Instant::now().checked_sub(GROUP_EVERY).unwrap();
+        assert!(live.observe(&index));
+        assert!(live.held.is_empty());
+        sink.finish().unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("total ").count(), 2, "one group for each directory: {text}");
+        let at = |name: &str| text.find(name).unwrap();
+        assert!(at("top.txt") < at("a.txt") && at("a.txt") < at("b.txt"), "{text}");
+    }
+
+    #[test]
+    fn a_closed_pipe_stops_the_scan() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let opts = options(&[]);
+        let mut sink = Sink::new(Printer::new(Closed, opts.format, false, false), None, false, None, false);
+        let mut live = feed_of(&opts, &mut sink, None);
+        let mut index = Index::new(r"C:\");
+        add(&mut index, 10, ROOT, attr::ARCHIVE, "a.txt");
+        assert!(!live.observe(&index));
+        assert_eq!(live.error.as_ref().map(io::Error::kind), Some(io::ErrorKind::BrokenPipe));
+        assert!(live.sink.matches() > 0, "so the directory walk does not start");
+    }
 }
