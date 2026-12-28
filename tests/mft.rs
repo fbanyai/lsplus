@@ -21,6 +21,11 @@ use lsplus::ntfs::volume::{self, Volume};
 
 const ELEVATED: &str = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1";
 
+/// Fails at once without elevation. Else a test with a second thread would never end.
+fn require_admin() {
+    assert!(lsplus::ntfs::sys::is_elevated(), "{ELEVATED}");
+}
+
 fn tree() -> TempTree {
     let t = TempTree::new("mft");
     t.file("README.md", 10);
@@ -45,6 +50,7 @@ fn both(base: &str, flags: &[&str], pattern: Option<&str>) -> (Vec<String>, Vec<
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn mft_results_match_the_walk() {
+    require_admin();
     let t = tree();
     let base = t.arg();
     let cases: [(&[&str], Option<&str>); 5] = [
@@ -64,6 +70,7 @@ fn mft_results_match_the_walk() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn mft_metadata_matches_the_walk() {
+    require_admin();
     let t = tree();
     let base = t.arg();
     let fields = |engine| -> BTreeSet<(String, Option<u64>, String)> {
@@ -84,6 +91,7 @@ fn mft_metadata_matches_the_walk() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn volume_root_has_many_entries() {
+    require_admin();
     let temp = std::env::temp_dir();
     let root: String = temp.to_string_lossy().chars().take(3).collect();
     let (n, out) = run(EngineChoice::Mft, &["-r", "-a", "--count", &root]);
@@ -94,6 +102,7 @@ fn volume_root_has_many_entries() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn cache_follows_the_journal() {
+    require_admin();
     let t = tree();
     let appdata = TempTree::new("appdata");
     // The test must not touch the real cache. No other test reads LOCALAPPDATA.
@@ -152,6 +161,7 @@ fn cache_follows_the_journal() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn live_index_follows_the_journal() {
+    require_admin();
     let t = tree();
     let appdata = TempTree::new("appdata-live");
     // The test must not touch the real cache. It sets a process-wide variable, like
@@ -209,6 +219,7 @@ fn live_index_follows_the_journal() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn file_that_changes_during_the_scan_is_found() {
+    require_admin();
     use std::io::Write as _;
     use std::sync::atomic::{AtomicBool, Ordering};
     let t = TempTree::new("busy");
@@ -234,6 +245,7 @@ fn file_that_changes_during_the_scan_is_found() {
 #[test]
 #[ignore = "needs an elevated prompt: cargo test --test mft -- --ignored --test-threads=1"]
 fn matches_printed_during_the_scan_are_complete_and_not_repeated() {
+    require_admin();
     let t = tree();
     let appdata = TempTree::new("appdata-stream");
     std::env::set_var("LOCALAPPDATA", appdata.path());

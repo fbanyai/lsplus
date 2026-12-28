@@ -5,7 +5,6 @@
 ## Open TODOs
 
 - [ ] Run the elevated MFT tests on the final code: `cargo test --test mft -- --ignored --test-threads=1`. The last run was before commits `18233e7`..`9c82b24` (glob detection, bare drive, timing line, grouped `-l`; `app.rs` `search_mft` changed) and before the GUI session, which added `live_index_follows_the_journal`. The GUI session shell was not elevated. All MFT tests now also cover the live path, and `matches_printed_during_the_scan_are_complete_and_not_repeated` is new. Not run yet.
-- [ ] Find why a non-elevated run of the ignored MFT tests did not end (20+ minutes, stopped by hand). The tests must fail fast without elevation.
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
 - [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted. Also a search during the index load (no cache file): rows that arrive, the change to the complete list, the selection kept, Move and Delete disabled.
 - [ ] Launcher: Enter during the index load, before the first row arrives, is lost and not deferred.
