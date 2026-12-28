@@ -89,7 +89,7 @@ impl App {
                         response.request_focus();
                         self.focus_search = false;
                     }
-                    if cross_button(ui, 22.0) {
+                    if cross_button(ui, 22.0).on_hover_text("Clear").clicked() {
                         self.query.text.clear();
                     }
                 });

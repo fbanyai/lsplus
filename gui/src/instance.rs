@@ -154,12 +154,23 @@ impl Drop for Guard {
 
 /// Reads one message. `None` for a bad or too large message. The sender is not trusted.
 fn receive(mut stream: TcpStream) -> Option<Message> {
-    stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+    // One deadline for the whole message: a slow sender must not hold the thread.
+    let deadline = Instant::now() + IO_TIMEOUT;
     let mut bytes = Vec::new();
-    (&mut stream).take(MAX_MESSAGE as u64 + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > MAX_MESSAGE {
-        return None;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+        if bytes.len() > MAX_MESSAGE {
+            return None;
+        }
     }
     let message = decode(&bytes)?;
     stream.write_all(&[ACK]).ok()?;
@@ -352,6 +363,33 @@ mod tests {
         hand_over(&path, &good).unwrap();
         assert_eq!(recv(&rx), good);
         assert!(rx.try_recv().is_err());
+        drop(guard);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_slow_sender_is_dropped_at_the_deadline_and_the_next_message_arrives() {
+        let path = lock_path("slow");
+        let mut guard = first(&path);
+        let rx = guard.listen(|| {});
+        let port = guard.port;
+        let slow = std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            // One byte each 300 ms. The write fails after the server closed the connection.
+            for _ in 0..30 {
+                if stream.write_all(&[0]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            start.elapsed()
+        });
+        let elapsed = slow.join().unwrap();
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        let good = msg(Some(r"D:\ok"), Some("fine"));
+        hand_over(&path, &good).unwrap();
+        assert_eq!(recv(&rx), good);
         drop(guard);
         cleanup(&path);
     }

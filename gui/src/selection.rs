@@ -3,10 +3,11 @@
 //! change or sort. It has no window and touches no file, so tests can drive it.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lsplus::filter::{entry_type, EntryType};
 use lsplus::ntfs::sys::file_op_supported;
+use lsplus::ntfs::volume::strip_verbatim;
 use lsplus::output::{human_size, Item};
 
 use crate::restricted::{components, Restricted};
@@ -235,6 +236,27 @@ impl Plan {
             text.push_str(&format!(" Skipped: {skipped}"));
         }
         text
+    }
+
+    /// The message for a job that failed. A batch can be half done, and the error names only one
+    /// path, so the text says that.
+    pub fn failed_text(&self, error: &str) -> String {
+        if self.targets.len() > 1 {
+            format!("The job of {} entries stopped with an error. Some entries may already be done. {error}", self.targets.len())
+        } else {
+            error.to_string()
+        }
+    }
+
+    /// The real folder of `dest` for a Move. A link is followed, so that the checks see where the
+    /// files go. The `Err` text says why the folder is refused.
+    pub fn resolve_destination(&self, dest: &Path, restricted: &Restricted) -> Result<PathBuf, String> {
+        let real = std::fs::canonicalize(dest).map_err(|e| format!("Cannot resolve the destination {}: {e}", dest.display()))?;
+        let real = PathBuf::from(strip_verbatim(&real.to_string_lossy()));
+        match self.destination_problem(&real.to_string_lossy(), restricted) {
+            Some(problem) => Err(problem),
+            None => Ok(real),
+        }
     }
 
     /// Why `dest` is no destination for Move, or `None` when it is allowed. A restricted tree,
@@ -480,6 +502,44 @@ mod tests {
         assert!(plan.destination_problem(r"C:\a", &r).is_none(), "the parent is allowed");
         assert!(plan.destination_problem(r"C:\", &r).is_none(), "a drive root is allowed");
         assert!(plan.destination_problem(r"D:\Backup", &r).is_none());
+    }
+
+    #[test]
+    fn the_plan_skips_a_folder_that_holds_a_restricted_tree() {
+        let r = Restricted::new(&[r"D:\Projetos\Keep".into()], &[]);
+        let plan = Plan::build(&[entry(r"D:\Projetos", attr::DIRECTORY), entry(r"D:\Projetos\Keep2", attr::DIRECTORY)], &r);
+        assert_eq!(plan.targets, [PathBuf::from(r"D:\Projetos\Keep2")]);
+        assert_eq!(plan.restricted, 1);
+    }
+
+    #[test]
+    fn a_batch_error_says_that_some_entries_may_be_done() {
+        let one = Plan::build(&[entry(r"C:\a", 0)], &list());
+        assert_eq!(one.failed_text("access is denied"), "access is denied");
+        let many = Plan::build(&[entry(r"C:\a", 0), entry(r"C:\b", 0)], &list());
+        let text = many.failed_text("access is denied");
+        assert!(text.contains("2 entries") && text.contains("may already be done") && text.ends_with("access is denied"), "{text}");
+    }
+
+    #[test]
+    fn a_link_destination_is_checked_by_its_real_folder() {
+        let base = std::env::temp_dir().join(format!("lsplus-gui-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (keep, free, link) = (base.join("keep"), base.join("free"), base.join("link"));
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::create_dir_all(&free).unwrap();
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&keep).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let keep_real = strip_verbatim(&std::fs::canonicalize(&keep).unwrap().to_string_lossy()).to_string();
+        let r = Restricted::new(&[keep_real], &[]);
+        let plan = Plan::build(&[entry(r"C:\a\f.txt", 0)], &r);
+        assert!(plan.destination_problem(&link.to_string_lossy(), &r).is_none(), "the text check misses the link");
+        assert!(plan.resolve_destination(&link, &r).unwrap_err().contains("restricted"));
+        let real = plan.resolve_destination(&free, &r).unwrap();
+        assert!(!real.to_string_lossy().starts_with(r"\\?\"), "{real:?}");
+        assert!(plan.resolve_destination(&base.join("missing"), &r).unwrap_err().contains("Cannot resolve"));
+        let _ = std::fs::remove_dir(&link);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

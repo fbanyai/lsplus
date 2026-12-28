@@ -94,7 +94,7 @@ impl App {
         ui.horizontal(|ui| {
             widgets::wordmark(ui, 22.0, 15.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if cross_button(ui, 24.0) {
+                if cross_button(ui, 24.0).on_hover_text("Hide").clicked() {
                     self.launcher.open = false;
                 }
             });

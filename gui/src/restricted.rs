@@ -24,6 +24,16 @@ fn is_drive_root(parts: &[String]) -> bool {
     matches!(parts, [only] if only.len() == 2 && only.ends_with(':') && only.as_bytes()[0].is_ascii_alphabetic())
 }
 
+/// The notices for the system folders that the defaults cannot protect: the variable is unset
+/// or is not an absolute path.
+pub fn default_notices(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    [("SystemRoot", "the Windows folder"), ("ProgramFiles", "Program Files"), ("ProgramData", "ProgramData")]
+        .into_iter()
+        .filter(|(name, _)| !var(name).is_some_and(|v| std::path::Path::new(&v).is_absolute()))
+        .map(|(name, what)| format!("{name} is not set or is not an absolute path: {what} is not protected"))
+        .collect()
+}
+
 /// The folders of `restricted_trees` in `gui.json` for a missing key: the system folders.
 pub fn default_trees(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut trees: Vec<String> = Vec::new();
@@ -79,7 +89,12 @@ impl Restricted {
         }
         let tree = self.trees.iter().find(|(tree, _)| parts.starts_with(tree)).map(|(_, text)| text);
         let entry = self.entries.iter().find(|(entry, _)| *entry == parts).map(|(_, text)| text);
-        tree.or(entry).cloned()
+        if let Some(text) = tree.or(entry) {
+            return Some(text.clone());
+        }
+        // A folder that holds a restricted path would take it along.
+        let inside = self.trees.iter().chain(&self.entries).find(|(restricted, _)| restricted.starts_with(&parts));
+        inside.map(|(_, text)| format!("{text} (inside this folder)"))
     }
 
     /// The restricted tree that holds the destination folder `path`, or `None`. A drive root and
@@ -188,6 +203,33 @@ mod tests {
             "USERPROFILE" => Some(r"C:\Users\Admin".into()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_folder_that_holds_a_restricted_tree_or_entry_is_blocked() {
+        let r = Restricted::new(&[r"D:\Projetos\Keep".into()], &[r"E:\Home\Admin".into()]);
+        for parent in [r"D:\Projetos", r"d:/projetos/", r"D:\Projetos\Keep"] {
+            assert!(r.source_block(parent).unwrap().contains(r"D:\Projetos\Keep"), "{parent}");
+        }
+        let deep = Restricted::new(&[r"D:\a\b\c\Keep".into()], &[]);
+        assert!(deep.source_block(r"D:\a").unwrap().contains(r"D:\a\b\c\Keep"), "a grandparent");
+        assert!(r.source_block(r"E:\Home").unwrap().contains(r"E:\Home\Admin"), "the parent of an entry");
+        for free in [r"D:\Projetos\Keep2", r"D:\Projetos\Kee", r"D:\Proj", r"D:\Other", r"E:\Hom"] {
+            assert!(r.source_block(free).is_none(), "{free}");
+        }
+        assert!(r.destination_block(r"D:\Projetos").is_none(), "a Move into the parent stays allowed");
+    }
+
+    #[test]
+    fn the_notices_name_each_unset_or_relative_system_variable() {
+        assert!(default_notices(vars).is_empty());
+        let notices = default_notices(|n| (n == "SystemRoot").then(|| r"C:\Windows".to_string()));
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].starts_with("ProgramFiles ") && notices[1].starts_with("ProgramData "));
+        let relative = default_notices(|n| Some(if n == "ProgramData" { "ProgramData".into() } else { r"C:\x".to_string() }));
+        assert_eq!(relative.len(), 1);
+        assert!(relative[0].starts_with("ProgramData "));
+        assert!(default_notices(|n| (n != "SystemRoot").then(|| r"C:\x".to_string()))[0].contains("Windows folder"));
     }
 
     #[test]

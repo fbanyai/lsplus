@@ -16,7 +16,7 @@ use crate::engine::{Engine, Event, Kind, Request};
 use crate::instance::{Guard, Message as InstanceMessage};
 use crate::launcher::Launcher;
 use crate::query::QueryState;
-use crate::restricted::Restricted;
+use crate::restricted::{default_notices, env_var, Restricted};
 use crate::results::SortKey;
 use crate::selection::Plan;
 use crate::session::{Message, Phase, SearchState, Session};
@@ -79,6 +79,7 @@ impl App {
         let loaded = config::open();
         let mut config = loaded.config;
         let mut notices: Vec<String> = loaded.message.into_iter().chain(instance_notice).collect();
+        notices.extend(default_notices(env_var));
         let instance_ctx = cc.egui_ctx.clone();
         let instance_events = instance.as_mut().map(|guard| guard.listen(move || instance_ctx.request_repaint()));
         let first_start = config.scope.is_none();
@@ -253,7 +254,7 @@ impl App {
         let messages: Vec<InstanceMessage> = rx.try_iter().collect();
         for message in messages {
             self.raise_window(ctx);
-            let scope = message.path.filter(|p| p.is_dir()).filter(|p| *p != self.scope);
+            let scope = message.path.filter(|p| is_drive_path(p)).filter(|p| p.is_dir()).filter(|p| *p != self.scope);
             let has_pattern = message.pattern.is_some();
             if let Some(pattern) = message.pattern {
                 self.query.text = pattern;
@@ -443,9 +444,10 @@ impl App {
             let Some(dest) = rfd::FileDialog::new().set_title(title).pick_folder() else {
                 return FileOpEnd::Cancelled;
             };
-            if let Some(problem) = plan.destination_problem(&dest.to_string_lossy(), &restricted) {
-                return FileOpEnd::Refused(problem);
-            }
+            let dest = match plan.resolve_destination(&dest, &restricted) {
+                Ok(dest) => dest,
+                Err(problem) => return FileOpEnd::Refused(problem),
+            };
             ran(&plan, "Moved", shell_move(&plan.targets, &dest))
         });
     }
@@ -577,8 +579,14 @@ fn ran(plan: &Plan, verb: &str, result: Result<bool, impl std::fmt::Display>) ->
     match result {
         Ok(true) => FileOpEnd::Ran { text: plan.done_text(verb), error: false },
         Ok(false) => FileOpEnd::Ran { text: "Cancelled: some entries may already be done".to_string(), error: false },
-        Err(e) => FileOpEnd::Ran { text: e.to_string(), error: true },
+        Err(e) => FileOpEnd::Ran { text: plan.failed_text(&e.to_string()), error: true },
     }
+}
+
+/// `true` for a path that starts with a drive letter, a colon and a backslash. A UNC, `\\?\`,
+/// device or relative path is no drive path: it must not reach the file system.
+fn is_drive_path(path: &Path) -> bool {
+    matches!(path.to_string_lossy().as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic())
 }
 
 /// The folder to search from a row: the row itself for a directory, else the folder that holds it.
@@ -630,6 +638,16 @@ mod tests {
         // A link to a directory is not followed: the search starts in the folder that holds it.
         let link = Item::new(r"C:\Users\All Users".into(), attr::DIRECTORY | attr::REPARSE_POINT, None);
         assert_eq!(row_folder(&link), r"C:\Users");
+    }
+
+    #[test]
+    fn a_hand_over_path_must_be_a_drive_path() {
+        for ok in [r"C:\x", r"d:\Projetos\a b", r"C:\"] {
+            assert!(is_drive_path(Path::new(ok)), "{ok}");
+        }
+        for bad in [r"\\host\share", r"\\?\C:\x", r"\\?\UNC\host\share", "C:x", r"x\y", r"\\.\pipe\x", "", "C:", "1:\\x"] {
+            assert!(!is_drive_path(Path::new(bad)), "{bad}");
+        }
     }
 
     #[test]

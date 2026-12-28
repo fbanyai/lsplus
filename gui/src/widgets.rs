@@ -109,8 +109,8 @@ pub fn magnifier(ui: &mut Ui, size: f32, color: Color32) {
     paint_magnifier(ui.painter(), rect, color);
 }
 
-/// A small round "x" button. Returns `true` on a click.
-pub fn cross_button(ui: &mut Ui, size: f32) -> bool {
+/// A small round "x" button. The caller reads the click from the response.
+pub fn cross_button(ui: &mut Ui, size: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
     if response.hovered() {
         ui.painter().circle_filled(rect.center(), size / 2.0, theme::HOVER_FILL);
@@ -119,7 +119,7 @@ pub fn cross_button(ui: &mut Ui, size: f32) -> bool {
     let r = rect.shrink(size * 0.3);
     ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
     ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
-    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// A filter chip with a remove mark. A text chip has an edit field for its value.
@@ -141,7 +141,7 @@ pub fn chip(ui: &mut Ui, label: &str, value: Option<(&mut String, &str)>, focus:
                     response.request_focus();
                 }
             }
-            removed = cross_button(ui, 18.0);
+            removed = cross_button(ui, 18.0).clicked();
         });
     });
     removed
