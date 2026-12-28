@@ -1,59 +1,93 @@
-//! Brutalist widgets: heavy borders, square corners, hard shadows.
+//! Fluent widgets: rounded pills, soft borders, accent buttons and painted type tiles.
 
 use std::ops::Range;
 
 use eframe::egui::{
-    self, text::LayoutJob, Color32, CursorIcon, FontId, Frame, Margin, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind,
+    self, text::LayoutJob, Color32, CursorIcon, FontId, Frame, Margin, Painter, Rect, Response, RichText, Sense, Shape, Stroke,
     TextFormat, Ui,
 };
 use lsplus::filter::{entry_type, extension, EntryType};
 
-use crate::theme::{self, black_family, BLACK, BLUE, GREEN, RED, WHITE, YELLOW};
+use crate::theme::{
+    self, semibold_family, ACCENT, ACCENT_HOVER, BUTTON_RADIUS, CHIP_FILL, FIELD_BORDER, FIELD_RADIUS, FILE_FILL, FILE_TEXT,
+    FOLDER_FILL, FOLDER_TEXT, GREEN, LINK_FILL, LINK_TEXT, PILL_RADIUS, RED, TEXT, TEXT_MUTED, WHITE,
+};
 
-/// A framed block with a heavy border and a hard shadow.
-pub fn block<R>(ui: &mut Ui, fill: Color32, shadow_px: i8, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::new()
-        .fill(fill)
-        .stroke(theme::border())
-        .shadow(theme::shadow(shadow_px))
-        .inner_margin(Margin::symmetric(14, 8))
-        .show(ui, add)
-        .inner
-}
-
-/// The frame of a text field.
+/// The frame of a text field: white, rounded, with an accent border.
 pub fn field_frame() -> Frame {
-    Frame::new().fill(WHITE).stroke(theme::border()).inner_margin(Margin::symmetric(10, 4))
+    Frame::new()
+        .fill(WHITE)
+        .stroke(Stroke::new(FIELD_BORDER, ACCENT))
+        .corner_radius(FIELD_RADIUS)
+        .inner_margin(Margin::symmetric(12, 8))
 }
 
-/// Black text in the heavy face.
-pub fn heavy(text: impl Into<String>, size: f32, color: Color32) -> RichText {
-    RichText::new(text).font(FontId::new(size, black_family())).color(color)
+/// Text in the semibold face.
+pub fn semibold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text).font(FontId::new(size, semibold_family())).color(color)
 }
 
-/// The `lsplus` wordmark in a black block.
-pub fn wordmark(ui: &mut Ui, size: f32) {
-    Frame::new().fill(BLACK).inner_margin(Margin::symmetric(12, 2)).show(ui, |ui| {
-        ui.label(heavy("lsplus", size, YELLOW));
+/// The app mark (a blue rounded square with a magnifier) and the `lsplus` name.
+pub fn wordmark(ui: &mut Ui, mark_size: f32, text_size: f32) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(mark_size, mark_size), Sense::hover());
+        ui.painter().rect_filled(rect, BUTTON_RADIUS + 1, ACCENT);
+        paint_magnifier(ui.painter(), rect.shrink(mark_size * 0.22), WHITE);
+        ui.label(semibold("lsplus", text_size, TEXT));
     });
 }
 
-/// A button with a fill color and a text color.
-pub fn solid_button(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
-    let label = RichText::new(text).color(fg);
-    ui.add(egui::Button::new(label).fill(fill).stroke(theme::border()).min_size(egui::vec2(0.0, 32.0)))
+/// How a button looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ButtonKind {
+    /// An accent fill with white text.
+    Primary,
+    /// A white fill with a soft border.
+    Secondary,
+    /// A white fill with red text and a red border.
+    Danger,
 }
 
-/// A button that opens a menu: a white block with a heavy border. `arrow` adds a down mark.
-pub fn menu_block<R>(ui: &mut Ui, label: &str, height: f32, arrow: bool, content: impl FnOnce(&mut Ui) -> R) -> Response {
+/// A rounded button of the given kind.
+pub fn button(ui: &mut Ui, text: &str, kind: ButtonKind) -> Response {
+    ui.scope(|ui| {
+        let label = match kind {
+            ButtonKind::Primary => {
+                let w = &mut ui.visuals_mut().widgets;
+                for (state, fill) in [(&mut w.inactive, ACCENT), (&mut w.hovered, ACCENT_HOVER), (&mut w.active, ACCENT_HOVER)] {
+                    state.weak_bg_fill = fill;
+                    state.bg_stroke = Stroke::NONE;
+                }
+                RichText::new(text).color(WHITE)
+            }
+            ButtonKind::Secondary => RichText::new(text).color(TEXT),
+            ButtonKind::Danger => {
+                let w = &mut ui.visuals_mut().widgets;
+                for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+                    state.bg_stroke = Stroke::new(1.0, RED);
+                }
+                RichText::new(text).color(RED)
+            }
+        };
+        ui.add(egui::Button::new(label).min_size(egui::vec2(0.0, 30.0)))
+    })
+    .inner
+}
+
+/// A pill that opens a menu. `arrow` adds a chevron.
+pub fn menu_pill<R>(ui: &mut Ui, label: &str, arrow: bool, content: impl FnOnce(&mut Ui) -> R) -> Response {
     let text = if arrow { format!("{label}    ") } else { label.to_string() };
-    let text = RichText::new(text).font(FontId::new(15.0, black_family()));
-    let button = egui::Button::new(text).fill(WHITE).stroke(theme::border()).min_size(egui::vec2(0.0, height));
+    let button = egui::Button::new(RichText::new(text).color(TEXT))
+        .fill(CHIP_FILL)
+        .stroke(theme::line())
+        .corner_radius(PILL_RADIUS)
+        .min_size(egui::vec2(0.0, 32.0));
     let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, content);
     if arrow {
         let c = egui::pos2(response.rect.right() - 16.0, response.rect.center().y);
-        let points = vec![c + egui::vec2(-5.0, -3.0), c + egui::vec2(5.0, -3.0), c + egui::vec2(0.0, 4.0)];
-        ui.painter().add(egui::Shape::convex_polygon(points, BLACK, Stroke::NONE));
+        let stroke = Stroke::new(1.5, TEXT);
+        ui.painter().line_segment([c + egui::vec2(-4.0, -2.0), c + egui::vec2(0.0, 2.0)], stroke);
+        ui.painter().line_segment([c + egui::vec2(0.0, 2.0), c + egui::vec2(4.0, -2.0)], stroke);
     }
     response
 }
@@ -75,70 +109,77 @@ pub fn magnifier(ui: &mut Ui, size: f32, color: Color32) {
     paint_magnifier(ui.painter(), rect, color);
 }
 
-/// The small mark that removes a chip. Returns `true` on a click.
-fn remove_mark(ui: &mut Ui) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
-    let stroke = Stroke::new(2.5, if response.hovered() { RED } else { BLACK });
-    let r = rect.shrink(4.0);
+/// A small round "x" button. Returns `true` on a click.
+pub fn cross_button(ui: &mut Ui, size: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    if response.hovered() {
+        ui.painter().circle_filled(rect.center(), size / 2.0, theme::HOVER_FILL);
+    }
+    let stroke = Stroke::new(1.5, if response.hovered() { RED } else { TEXT_MUTED });
+    let r = rect.shrink(size * 0.3);
     ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
     ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
-/// A yellow filter chip with a remove mark. A text chip has an edit field for its value.
+/// A filter chip with a remove mark. A text chip has an edit field for its value.
 /// Returns `true` when the mark is clicked.
 pub fn chip(ui: &mut Ui, label: &str, value: Option<(&mut String, &str)>, focus: bool) -> bool {
     let mut removed = false;
-    Frame::new().fill(YELLOW).stroke(Stroke::new(2.5, BLACK)).inner_margin(Margin::symmetric(8, 2)).show(ui, |ui| {
+    Frame::new().fill(CHIP_FILL).stroke(theme::line()).corner_radius(PILL_RADIUS).inner_margin(Margin::symmetric(12, 3)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(label).size(14.0));
+            ui.label(semibold(label, 13.0, TEXT));
             if let Some((text, hint)) = value {
                 let edit = egui::TextEdit::singleline(text)
                     .id_salt(("chip", label))
                     .hint_text(hint)
                     .desired_width(84.0)
-                    .frame(Frame::new().fill(WHITE).stroke(Stroke::new(2.0, BLACK)).inner_margin(Margin::symmetric(4, 1)));
+                    .frame(Frame::new().fill(WHITE).stroke(theme::line()).corner_radius(PILL_RADIUS).inner_margin(Margin::symmetric(8, 1)));
                 let response = ui.add(edit);
                 if focus {
                     response.request_focus();
                 }
             }
-            removed = remove_mark(ui);
+            removed = cross_button(ui, 18.0);
         });
     });
     removed
 }
 
-/// A group of exclusive options. The selected one is blue.
+/// A pill group of exclusive options. The selected one is a filled accent pill.
 pub fn toggle_group<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: &[(T, &str)]) {
-    let font = FontId::new(15.0, black_family());
-    let mut outer: Option<egui::Rect> = None;
-    ui.spacing_mut().item_spacing.x = 0.0;
-    ui.horizontal(|ui| {
-        for (n, (value, label)) in options.iter().enumerate() {
-            let selected = *current == *value;
-            let color = if selected { WHITE } else { BLACK };
-            let galley = ui.painter().layout_no_wrap((*label).to_string(), font.clone(), color);
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 36.0, 32.0), Sense::click());
-            let fill = if selected { BLUE } else if response.hovered() { YELLOW } else { WHITE };
-            ui.painter().rect_filled(rect, 0.0, fill);
-            if n > 0 {
-                ui.painter().line_segment([rect.left_top(), rect.left_bottom()], theme::border());
+    let font = FontId::new(14.0, semibold_family());
+    let background = ui.painter().add(Shape::Noop);
+    let mut outer: Option<Rect> = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal(|ui| {
+            for (value, label) in options {
+                let selected = *current == *value;
+                let color = if selected { WHITE } else { TEXT };
+                let galley = ui.painter().layout_no_wrap((*label).to_string(), font.clone(), color);
+                let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 28.0, 32.0), Sense::click());
+                if selected {
+                    ui.painter().rect_filled(rect.shrink(3.0), PILL_RADIUS, ACCENT);
+                } else if response.hovered() {
+                    ui.painter().rect_filled(rect.shrink(3.0), PILL_RADIUS, theme::HOVER_FILL);
+                }
+                ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+                if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+                    *current = *value;
+                }
+                outer = Some(outer.map_or(rect, |o| o.union(rect)));
             }
-            ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
-            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
-                *current = *value;
-            }
-            outer = Some(outer.map_or(rect, |o| o.union(rect)));
-        }
+        });
     });
     if let Some(rect) = outer {
-        ui.painter().rect_stroke(rect, 0.0, theme::border(), StrokeKind::Inside);
+        let pill = egui::epaint::RectShape::new(rect, PILL_RADIUS, WHITE, theme::line(), egui::StrokeKind::Inside);
+        ui.painter().set(background, pill);
     }
 }
 
-/// How the type badge of an entry looks.
+/// How the type tile of an entry looks.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BadgeStyle {
     pub label: String,
@@ -146,18 +187,18 @@ pub struct BadgeStyle {
     pub fg: Color32,
 }
 
-/// The badge for an entry: a type mark for links and folders, else the file extension.
+/// The tile for an entry: a type mark for links and folders, else the file extension.
 pub fn badge_style(attrs: u32, name: &str) -> BadgeStyle {
     let (label, fill, fg) = match entry_type(attrs) {
-        EntryType::Link => ("LNK".to_string(), WHITE, BLACK),
-        EntryType::Dir => ("DIR".to_string(), BLACK, WHITE),
+        EntryType::Link => ("LNK".to_string(), LINK_FILL, LINK_TEXT),
+        EntryType::Dir => ("DIR".to_string(), FOLDER_FILL, FOLDER_TEXT),
         EntryType::File => {
             let ext = extension(name).map(str::to_lowercase);
             let label = ext.as_deref().map_or_else(|| "---".to_string(), |e| e.chars().take(3).collect::<String>().to_uppercase());
             let (fill, fg) = match ext.as_deref() {
                 Some("pdf") => (RED, WHITE),
                 Some("xls" | "xlsx" | "xlsm" | "csv") => (GREEN, WHITE),
-                _ => (WHITE, BLACK),
+                _ => (FILE_FILL, FILE_TEXT),
             };
             (label, fill, fg)
         }
@@ -165,13 +206,12 @@ pub fn badge_style(attrs: u32, name: &str) -> BadgeStyle {
     BadgeStyle { label, fill, fg }
 }
 
-/// A small type badge.
+/// A small rounded type tile.
 pub fn badge(ui: &mut Ui, attrs: u32, name: &str) {
     let style = badge_style(attrs, name);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 18.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, style.fill);
-    ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.5, BLACK), StrokeKind::Inside);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, style.label, FontId::new(10.0, black_family()), style.fg);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 22.0), Sense::hover());
+    ui.painter().rect_filled(rect, BUTTON_RADIUS, style.fill);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, style.label, FontId::new(10.0, semibold_family()), style.fg);
 }
 
 /// A piece of text, with a flag for the matched part.
@@ -195,12 +235,12 @@ pub fn segments(text: &str, hit: Option<Range<usize>>) -> Vec<Segment<'_>> {
         .collect()
 }
 
-/// The text with the match on a yellow background.
+/// The text with the match in semibold accent blue.
 pub fn highlight_job(text: &str, hit: Option<Range<usize>>, font: &FontId, color: Color32) -> LayoutJob {
     let mut job = LayoutJob::default();
     for segment in segments(text, hit) {
         let format = if segment.hit {
-            TextFormat { font_id: font.clone(), color: BLACK, background: YELLOW, ..TextFormat::default() }
+            TextFormat { font_id: FontId::new(font.size, semibold_family()), color: ACCENT, ..TextFormat::default() }
         } else {
             TextFormat { font_id: font.clone(), color, ..TextFormat::default() }
         };
@@ -256,13 +296,18 @@ mod tests {
     }
 
     #[test]
-    fn the_job_text_is_the_name_and_only_the_match_has_a_background() {
+    fn the_job_text_is_the_name_and_only_the_match_is_accent_and_semibold() {
         let font = FontId::proportional(14.0);
-        let job = highlight_job("annual_report.pdf", Some(7..13), &font, BLACK);
+        let job = highlight_job("annual_report.pdf", Some(7..13), &font, TEXT);
         assert_eq!(job.text, "annual_report.pdf");
-        let marked: Vec<&str> =
-            job.sections.iter().filter(|s| s.format.background == YELLOW).map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0]).collect();
+        let marked: Vec<&str> = job
+            .sections
+            .iter()
+            .filter(|s| s.format.color == ACCENT && s.format.font_id.family == semibold_family())
+            .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
         assert_eq!(marked, ["report"]);
+        assert!(job.sections.iter().all(|s| s.format.background == Color32::TRANSPARENT), "no highlight background");
     }
 
     #[test]
@@ -271,10 +316,13 @@ mod tests {
         assert_eq!((pdf.label.as_str(), pdf.fill), ("PDF", RED));
         let sheet = badge_style(attr::ARCHIVE, "q4.xlsx");
         assert_eq!((sheet.label.as_str(), sheet.fill), ("XLS", GREEN));
+        assert_eq!(badge_style(attr::ARCHIVE, "notes.txt").fill, FILE_FILL);
         assert_eq!(badge_style(attr::ARCHIVE, "Makefile").label, "---");
         assert_eq!(badge_style(attr::ARCHIVE, ".gitignore").label, "---", "a leading dot is no extension");
-        assert_eq!(badge_style(attr::DIRECTORY, "src.pdf").label, "DIR", "a folder is a folder");
-        assert_eq!(badge_style(attr::DIRECTORY | attr::REPARSE_POINT, "link").label, "LNK");
+        let dir = badge_style(attr::DIRECTORY, "src.pdf");
+        assert_eq!((dir.label.as_str(), dir.fill), ("DIR", FOLDER_FILL), "a folder is a folder");
+        let link = badge_style(attr::DIRECTORY | attr::REPARSE_POINT, "link");
+        assert_eq!((link.label.as_str(), link.fill), ("LNK", LINK_FILL));
         assert_eq!(badge_style(attr::ARCHIVE, "a.ñandú").label, "ÑAN");
     }
 }

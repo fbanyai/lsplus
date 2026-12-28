@@ -1,9 +1,6 @@
 //! The main window.
 
-use eframe::egui::{
-    self, Align, Color32, FontId, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, Shape, Stroke, StrokeKind,
-    TextEdit, Ui,
-};
+use eframe::egui::{self, Align, FontId, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, Shape, Stroke, TextEdit, Ui};
 use egui_extras::{Column, TableBuilder};
 use lsplus::filter::{now_filetime, EntryType};
 use lsplus::ntfs::sys::fixed_drives;
@@ -15,12 +12,13 @@ use crate::format::{elapsed, group_thousands, human_count};
 use crate::query::PatternMode;
 use crate::results::SortKey;
 use crate::session::{Phase, SearchState};
-use crate::theme::{self, black_family, semibold_family, BLACK, BLUE, RED, WHITE, YELLOW};
-use crate::widgets::{self, badge, block, chip, field_frame, heavy, highlight_job, menu_block, paint_magnifier, solid_button, toggle_group};
+use crate::theme::{self, semibold_family, ACCENT, RED, SURFACE, TEXT, TEXT_MUTED, WHITE};
+use crate::widgets::{
+    self, badge, button, chip, cross_button, field_frame, highlight_job, menu_pill, semibold, toggle_group, ButtonKind,
+};
 
-const ROW_HEIGHT: f32 = 26.0;
+const ROW_HEIGHT: f32 = 32.0;
 const HEADER_HEIGHT: f32 = 32.0;
-const COUNTER_WIDTH: f32 = 200.0;
 const SCOPE_LABEL_MAX: usize = 26;
 
 /// The scope text for the scope button: long paths keep their end.
@@ -33,28 +31,20 @@ fn scope_label(scope: &str) -> String {
     format!("...{tail}")
 }
 
-/// Heavy text for the counter, smaller for long numbers.
-fn counter_size(text: &str) -> f32 {
-    match text.len() {
-        0..=5 => 46.0,
-        6..=7 => 38.0,
-        _ => 28.0,
-    }
-}
-
 impl App {
     pub(crate) fn show_main(&mut self, ui: &mut Ui) {
-        let title = Frame::new().fill(YELLOW).stroke(theme::border()).inner_margin(Margin::symmetric(14, 8));
-        egui::Panel::top("title").frame(title).show(ui, |ui| self.title_bar(ui));
-        let status = Frame::new().fill(YELLOW).stroke(theme::border()).inner_margin(Margin::symmetric(14, 6));
+        let title = Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(16, 10));
+        egui::Panel::top("title").frame(title).show_separator_line(false).show(ui, |ui| self.title_bar(ui));
+        let status = Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(16, 8));
         egui::Panel::bottom("status").frame(status).show(ui, |ui| self.status_bar(ui));
         if !self.core.selection.is_empty() {
-            let summary = Frame::new().fill(WHITE).stroke(theme::border()).inner_margin(Margin::symmetric(14, 6));
+            let summary = Frame::new().fill(WHITE).inner_margin(Margin::symmetric(16, 8));
             egui::Panel::bottom("selection").frame(summary).show(ui, |ui| self.selection_bar(ui));
         }
-        let body = Frame::new().fill(theme::PAPER).inner_margin(Margin::same(14));
+        let body = Frame::new().fill(SURFACE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 8 });
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
-            self.search_area(ui);
+            self.search_row(ui);
+            self.chip_row(ui);
             ui.add_space(4.0);
             self.results_area(ui);
         });
@@ -62,11 +52,11 @@ impl App {
 
     fn title_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            widgets::wordmark(ui, 26.0);
+            widgets::wordmark(ui, 26.0, 17.0);
             if !self.elevated {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let button = solid_button(ui, "Restart as administrator", BLACK, YELLOW);
-                    if button.on_hover_text("Run as administrator to search with the MFT engine").clicked() {
+                    let restart = button(ui, "Restart as administrator", ButtonKind::Primary);
+                    if restart.on_hover_text("Run as administrator to search with the MFT engine").clicked() {
                         self.restart_as_admin();
                     }
                 });
@@ -74,36 +64,24 @@ impl App {
         });
     }
 
-    fn search_area(&mut self, ui: &mut Ui) {
-        ui.horizontal_top(|ui| {
-            let left_width = (ui.available_width() - COUNTER_WIDTH - 40.0 - ui.spacing().item_spacing.x).max(360.0);
-            ui.vertical(|ui| {
-                ui.set_width(left_width);
-                self.search_row(ui);
-                self.chip_row(ui);
-                self.mode_row(ui);
-            });
-            self.counter(ui);
-        });
-    }
-
     fn search_row(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            self.scope_menu(ui);
             let id = Id::unique("main_search");
             let focused = ui.memory(|m| m.has_focus(id));
-            let button_width = 52.0;
-            let field_width = ui.available_width() - button_width - ui.spacing().item_spacing.x * 2.0 - 56.0;
-            let field = field_frame().show(ui, |ui| {
+            let button_width = 84.0;
+            // The field frame: borders, margins, the magnifier, the clear mark and the gaps between them.
+            let field_extra = 96.0;
+            let field_width = ui.available_width() - button_width - ui.spacing().item_spacing.x - field_extra;
+            field_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    widgets::magnifier(ui, 22.0, BLACK);
+                    widgets::magnifier(ui, 20.0, TEXT_MUTED);
                     if focused {
                         self.search_keys(ui);
                     }
                     let edit = TextEdit::singleline(&mut self.query.text)
                         .id(id)
                         .hint_text("Search")
-                        .font(FontId::new(20.0, black_family()))
+                        .font(FontId::new(18.0, semibold_family()))
                         .frame(Frame::NONE)
                         .desired_width(field_width);
                     let response = ui.add(edit);
@@ -111,13 +89,12 @@ impl App {
                         response.request_focus();
                         self.focus_search = false;
                     }
+                    if cross_button(ui, 22.0) {
+                        self.query.text.clear();
+                    }
                 });
             });
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(button_width, field.response.rect.height()), Sense::click());
-            ui.painter().rect_filled(rect, 0.0, BLUE);
-            ui.painter().rect_stroke(rect, 0.0, theme::border(), StrokeKind::Inside);
-            paint_magnifier(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0)), WHITE);
-            if response.on_hover_text("Search").clicked() {
+            if button(ui, "Search", ButtonKind::Primary).on_hover_text("Search").clicked() {
                 self.start_search();
             }
         });
@@ -150,7 +127,7 @@ impl App {
 
     fn scope_menu(&mut self, ui: &mut Ui) {
         let label = scope_label(&self.scope.to_string_lossy());
-        menu_block(ui, &label, 44.0, true, |ui| {
+        menu_pill(ui, &label, true, |ui| {
             for drive in fixed_drives() {
                 if ui.button(&drive).clicked() {
                     self.set_scope(drive);
@@ -166,9 +143,11 @@ impl App {
         .on_hover_text("Search scope");
     }
 
+    /// The scope, the filter chips, the mode switch and its hint.
     fn chip_row(&mut self, ui: &mut Ui) {
         let focus = self.chip_focus.take();
         ui.horizontal_wrapped(|ui| {
+            self.scope_menu(ui);
             if let Some(kind) = self.query.entry_type {
                 let label = match kind {
                     EntryType::File => "type: file",
@@ -190,11 +169,19 @@ impl App {
                 self.query.full_path = false;
             }
             self.add_filter_menu(ui);
+            ui.add_space(8.0);
+            toggle_group(ui, &mut self.query.mode, &PatternMode::ALL);
+            if let Some(error) = &self.core.filter_error {
+                ui.label(RichText::new(error.to_string()).color(RED));
+            } else if self.kind() == Some(Kind::Walk) {
+                let text = if self.core.stale { "Press Enter to search" } else { "Enter starts a search" };
+                ui.label(RichText::new(text).color(TEXT_MUTED));
+            }
         });
     }
 
     fn add_filter_menu(&mut self, ui: &mut Ui) {
-        menu_block(ui, "+ filter", 0.0, false, |ui| {
+        menu_pill(ui, "+ filter", false, |ui| {
             let q = &mut self.query;
             let mut choice = None;
             for (label, kind) in [("Type: file", EntryType::File), ("Type: directory", EntryType::Dir), ("Type: link", EntryType::Link)] {
@@ -229,32 +216,6 @@ impl App {
         });
     }
 
-    fn mode_row(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            toggle_group(ui, &mut self.query.mode, &PatternMode::ALL);
-            ui.add_space(8.0);
-            if let Some(error) = &self.core.filter_error {
-                ui.label(RichText::new(error.to_string()).color(RED).size(14.0));
-            } else if self.kind() == Some(Kind::Walk) {
-                let text = if self.core.stale { "Press Enter to search" } else { "Enter starts a search" };
-                ui.label(RichText::new(text).font(FontId::new(14.0, semibold_family())));
-            }
-        });
-    }
-
-    fn counter(&mut self, ui: &mut Ui) {
-        let total = group_thousands(self.core.results.total);
-        let word = if self.core.results.total == 1 { "match" } else { "matches" };
-        block(ui, YELLOW, 6, |ui| {
-            ui.set_width(COUNTER_WIDTH - 28.0);
-            ui.vertical_centered(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(heavy(total.clone(), counter_size(&total), BLACK));
-                ui.label(heavy(word, 20.0, BLACK));
-            });
-        });
-    }
-
     /// What to say in place of the results.
     pub(crate) fn empty_text(&self) -> &'static str {
         match (&self.core.phase, &self.core.state) {
@@ -269,13 +230,12 @@ impl App {
 
     fn results_area(&mut self, ui: &mut Ui) {
         let area = ui.available_rect_before_wrap();
-        // One white block: the table draws its 3 px border, the header and the grid lines.
-        Frame::new().fill(WHITE).show(ui, |ui| self.table(ui));
+        self.table(ui);
         if self.core.results.shown == 0 {
-            // The header stays. The text sits in the body below it, inside the same block.
+            // The header stays. The text sits in the body below it.
             let at = egui::pos2(area.center().x, area.top() + HEADER_HEIGHT + 70.0);
-            let font = FontId::new(22.0, black_family());
-            ui.painter().text(at, egui::Align2::CENTER_CENTER, self.empty_text(), font, BLACK);
+            let font = FontId::new(18.0, semibold_family());
+            ui.painter().text(at, egui::Align2::CENTER_CENTER, self.empty_text(), font, TEXT_MUTED);
         }
     }
 
@@ -324,34 +284,36 @@ impl App {
                     let is_cursor = selected == Some(index);
                     let is_selected = results.get(index).is_some_and(|item| selection.contains(&item.path));
                     row.set_selected(is_selected);
-                    let fg = if is_selected { WHITE } else { BLACK };
                     match results.get(index) {
                         Some(item) => {
                             let hit = filter.as_ref().and_then(|f| f.matcher.find(item.name()));
                             row.col(|ui| {
                                 if is_cursor {
-                                    // The keyboard cursor: a thin bar at the left edge of the row.
+                                    // The keyboard cursor: a thin accent bar at the left edge of the row.
                                     let cell = ui.max_rect();
-                                    let bar = egui::Rect::from_min_size(cell.left_top(), egui::vec2(4.0, cell.height()));
-                                    ui.painter().rect_filled(bar, 0.0, YELLOW);
+                                    let bar = egui::Rect::from_center_size(
+                                        egui::pos2(cell.left() + 2.0, cell.center().y),
+                                        egui::vec2(3.0, cell.height() - 14.0),
+                                    );
+                                    ui.painter().rect_filled(bar, 2.0, ACCENT);
                                 }
                                 badge(ui, item.attrs, item.name());
-                                let font = FontId::new(15.0, egui::FontFamily::Proportional);
-                                ui.add(egui::Label::new(highlight_job(item.name(), hit, &font, fg)).truncate());
+                                let font = FontId::new(14.0, egui::FontFamily::Proportional);
+                                ui.add(egui::Label::new(highlight_job(item.name(), hit, &font, TEXT)).truncate());
                             });
                             let (_, path_cell) = row.col(|ui| {
-                                ui.add(egui::Label::new(secondary(item.dir(), fg)).truncate());
+                                ui.add(egui::Label::new(secondary(item.dir())).truncate());
                             });
                             if path_cell.on_hover_cursor(egui::CursorIcon::PointingHand).double_clicked() {
                                 action = Some((index, RowAction::OpenFolder));
                             }
                             row.col(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(secondary(&size_text(item), fg));
+                                    ui.label(secondary(&size_text(item)));
                                 });
                             });
                             row.col(|ui| {
-                                ui.label(secondary(&time_text(item, now), fg));
+                                ui.label(secondary(&time_text(item, now)));
                             });
                         }
                         None => {
@@ -436,16 +398,16 @@ impl App {
         let text = self.core.selection.summary().text(restricted);
         let file_ops = self.file_op_enabled();
         ui.horizontal(|ui| {
-            ui.label(RichText::new(text).font(FontId::new(15.0, black_family())));
+            ui.label(semibold(text, 14.0, TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if solid_button(ui, "Clear", WHITE, BLACK).clicked() {
+                if button(ui, "Clear", ButtonKind::Secondary).clicked() {
                     self.core.selection.clear();
                 }
                 ui.add_enabled_ui(file_ops, |ui| {
-                    if solid_button(ui, "Delete", RED, WHITE).clicked() {
+                    if button(ui, "Delete", ButtonKind::Danger).clicked() {
                         self.delete_selected();
                     }
-                    if solid_button(ui, "Move to...", WHITE, BLACK).clicked() {
+                    if button(ui, "Move to...", ButtonKind::Secondary).clicked() {
                         self.move_selected();
                     }
                 });
@@ -481,13 +443,21 @@ impl App {
             SearchState::Idle => {}
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(parts.join(" | ")).size(15.0));
+            info_mark(ui);
+            for (n, part) in parts.iter().enumerate() {
+                if n > 0 {
+                    bar(ui);
+                }
+                ui.label(RichText::new(part).size(13.0).color(TEXT_MUTED));
+            }
             if let Some(message) = &self.core.message {
-                let color = if message.error { RED } else { BLACK };
-                ui.label(RichText::new(format!(" {} ", message.text)).size(15.0).color(color).background_color(WHITE));
+                bar(ui);
+                let color = if message.error { RED } else { TEXT };
+                ui.label(semibold(&message.text, 13.0, color));
             }
             for notice in &self.core.notices {
-                ui.label(RichText::new(notice).font(FontId::new(13.0, semibold_family())));
+                bar(ui);
+                ui.label(RichText::new(notice).size(13.0).color(TEXT_MUTED));
             }
         });
     }
@@ -512,8 +482,24 @@ fn text_chip(ui: &mut Ui, label: &str, hint: &str, slot: &mut Option<String>, fo
     }
 }
 
-fn secondary(text: &str, color: Color32) -> RichText {
-    RichText::new(text).font(FontId::new(14.0, semibold_family())).color(color)
+fn secondary(text: &str) -> RichText {
+    RichText::new(text).color(TEXT)
+}
+
+/// A circle with an "i": the mark at the start of the status bar.
+fn info_mark(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+    let stroke = Stroke::new(1.2, TEXT_MUTED);
+    let c = rect.center();
+    ui.painter().circle_stroke(c, 7.0, stroke);
+    ui.painter().circle_filled(c + egui::vec2(0.0, -2.6), 0.9, TEXT_MUTED);
+    ui.painter().line_segment([c + egui::vec2(0.0, -0.4), c + egui::vec2(0.0, 3.4)], stroke);
+}
+
+/// A thin vertical bar between the parts of the status bar.
+fn bar(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 14.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme::LINE);
 }
 
 fn size_text(item: &Item) -> String {
@@ -525,7 +511,7 @@ fn time_text(item: &Item, now: i64) -> String {
 }
 
 fn header_cell(ui: &mut Ui, key: SortKey, sort: Option<crate::results::Sort>) {
-    ui.label(RichText::new(key.label()).font(FontId::new(15.0, black_family())).color(BLACK));
+    ui.label(semibold(key.label(), 13.0, TEXT));
     if let Some(s) = sort.filter(|s| s.key == key) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
         let points = if s.ascending {
@@ -533,7 +519,7 @@ fn header_cell(ui: &mut Ui, key: SortKey, sort: Option<crate::results::Sort>) {
         } else {
             vec![rect.left_top(), rect.right_top(), rect.center_bottom()]
         };
-        ui.painter().add(Shape::convex_polygon(points, BLACK, Stroke::NONE));
+        ui.painter().add(Shape::convex_polygon(points, TEXT_MUTED, Stroke::NONE));
     }
 }
 
@@ -560,12 +546,5 @@ mod tests {
         assert_eq!(label.chars().count(), SCOPE_LABEL_MAX);
         let wide = scope_label(&format!(r"D:\{}", "\u{65e5}\u{672c}\u{8a9e}".repeat(20)));
         assert_eq!(wide.chars().count(), SCOPE_LABEL_MAX);
-    }
-
-    #[test]
-    fn the_counter_size_steps_down_at_the_length_limits() {
-        for (text, size) in [("0", 46.0), ("1,284", 46.0), ("12,845", 38.0), ("128,400", 38.0), ("1,284,000", 28.0)] {
-            assert_eq!(counter_size(text), size, "{text}");
-        }
     }
 }

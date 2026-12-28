@@ -8,6 +8,7 @@ use eframe::egui;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use crate::theme;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,15 +28,37 @@ pub struct Tray {
 }
 
 const ICON_SIZE: u32 = 32;
-const ICON_BORDER: u32 = 4;
+/// Corner radius of the icon square, in pixels.
+const ICON_RADIUS: f32 = 7.0;
 
-/// A yellow square with a black border, as RGBA pixels.
+/// Distance from the point to the segment.
+fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
+}
+
+/// A blue rounded square with a white magnifier, as RGBA pixels. The corners are transparent.
 pub fn icon_rgba() -> Vec<u8> {
+    let size = ICON_SIZE as f32;
+    let (center, radius, handle) = ((13.5, 13.5), 6.5, ((18.5, 18.5), (25.0, 25.0)));
     let mut pixels = Vec::with_capacity((ICON_SIZE * ICON_SIZE * 4) as usize);
     for y in 0..ICON_SIZE {
         for x in 0..ICON_SIZE {
-            let edge = x < ICON_BORDER || y < ICON_BORDER || x >= ICON_SIZE - ICON_BORDER || y >= ICON_SIZE - ICON_BORDER;
-            pixels.extend_from_slice(if edge { &[0x0A, 0x0A, 0x0A, 0xFF] } else { &[0xFF, 0xD4, 0x00, 0xFF] });
+            let p = (x as f32 + 0.5, y as f32 + 0.5);
+            // The distance outside the rounded square: it is above 0 in a cut corner.
+            let (cx, cy) = (p.0.clamp(ICON_RADIUS, size - ICON_RADIUS), p.1.clamp(ICON_RADIUS, size - ICON_RADIUS));
+            let outside = ((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt() > ICON_RADIUS;
+            let ring = (((p.0 - center.0).powi(2) + (p.1 - center.1).powi(2)).sqrt() - radius).abs() < 1.5;
+            let glass = ring || segment_distance(p, handle.0, handle.1) < 1.75;
+            let color = if outside {
+                [0, 0, 0, 0]
+            } else if glass {
+                theme::WHITE.to_array()
+            } else {
+                theme::ACCENT.to_array()
+            };
+            pixels.extend_from_slice(&color);
         }
     }
     pixels
@@ -139,17 +162,19 @@ mod tests {
     use global_hotkey::hotkey::{Code, Modifiers};
 
     #[test]
-    fn the_icon_is_a_yellow_square_with_a_black_border() {
+    fn the_icon_is_a_blue_rounded_square_with_a_white_magnifier() {
         let px = icon_rgba();
         assert_eq!(px.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
         let at = |x: u32, y: u32| {
             let i = ((y * ICON_SIZE + x) * 4) as usize;
             [px[i], px[i + 1], px[i + 2], px[i + 3]]
         };
-        assert_eq!(at(0, 0), [0x0A, 0x0A, 0x0A, 0xFF]);
-        assert_eq!(at(ICON_SIZE - 1, 10), [0x0A, 0x0A, 0x0A, 0xFF]);
-        assert_eq!(at(ICON_BORDER, ICON_BORDER), [0xFF, 0xD4, 0x00, 0xFF]);
-        assert_eq!(at(16, 16), [0xFF, 0xD4, 0x00, 0xFF]);
+        assert_eq!(at(0, 0)[3], 0, "the corner is cut");
+        assert_eq!(at(ICON_SIZE - 1, ICON_SIZE - 1)[3], 0);
+        assert_eq!(at(16, 1), theme::ACCENT.to_array());
+        assert_eq!(at(13, 7), theme::WHITE.to_array(), "the top of the lens ring");
+        assert_eq!(at(13, 13), theme::ACCENT.to_array(), "inside the lens");
+        assert_eq!(at(22, 22), theme::WHITE.to_array(), "the handle");
     }
 
     #[test]

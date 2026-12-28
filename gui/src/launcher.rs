@@ -1,18 +1,20 @@
 //! The quick launcher: a small window with the search field and the first results.
 
 use eframe::egui::{
-    self, text::{CCursor, CCursorRange}, Align, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, Stroke, StrokeKind,
-    TextEdit, Ui, UiBuilder, ViewportBuilder, ViewportCommand, ViewportId,
+    self,
+    text::{CCursor, CCursorRange},
+    Align, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, TextEdit, Ui, UiBuilder, ViewportBuilder, ViewportCommand,
+    ViewportId,
 };
 
 use crate::app::App;
-use crate::theme::{self, black_family, semibold_family, BLACK, BLUE, PAPER, WHITE, YELLOW};
-use crate::widgets::{self, badge, field_frame, heavy, highlight_job};
+use crate::theme::{self, semibold_family, BUTTON_RADIUS, SELECTED_FILL, TEXT, TEXT_MUTED, WHITE};
+use crate::widgets::{self, badge, cross_button, field_frame, highlight_job, semibold};
 
 /// Results in the launcher.
 const ROWS: usize = 8;
-const ROW_HEIGHT: f32 = 34.0;
-const WINDOW_SIZE: egui::Vec2 = egui::vec2(640.0, 420.0);
+const ROW_HEIGHT: f32 = 46.0;
+const WINDOW_SIZE: egui::Vec2 = egui::vec2(640.0, 560.0);
 
 #[derive(Default)]
 pub struct Launcher {
@@ -72,7 +74,7 @@ impl App {
             self.core.launcher_sel = (self.core.launcher_sel + 1).min(visible.saturating_sub(1));
         }
         let sel = (self.core.launcher_sel < visible).then_some(self.core.launcher_sel);
-        let frame = Frame::new().fill(PAPER).stroke(theme::border()).inner_margin(Margin::same(10));
+        let frame = Frame::new().fill(WHITE).stroke(theme::line()).inner_margin(Margin::same(14));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             self.launcher_header(ui);
@@ -89,21 +91,12 @@ impl App {
     }
 
     fn launcher_header(&mut self, ui: &mut Ui) {
-        Frame::new().fill(YELLOW).stroke(Stroke::new(2.5, BLACK)).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                widgets::wordmark(ui, 18.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
-                    ui.painter().rect_filled(rect, 0.0, if response.hovered() { theme::RED } else { WHITE });
-                    ui.painter().rect_stroke(rect, 0.0, Stroke::new(2.5, BLACK), StrokeKind::Inside);
-                    let cross = rect.shrink(8.0);
-                    let stroke = Stroke::new(2.5, BLACK);
-                    ui.painter().line_segment([cross.left_top(), cross.right_bottom()], stroke);
-                    ui.painter().line_segment([cross.right_top(), cross.left_bottom()], stroke);
-                    if response.on_hover_text("Hide").clicked() {
-                        self.launcher.open = false;
-                    }
-                });
+        ui.horizontal(|ui| {
+            widgets::wordmark(ui, 22.0, 15.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if cross_button(ui, 24.0) {
+                    self.launcher.open = false;
+                }
             });
         });
     }
@@ -112,11 +105,11 @@ impl App {
         let id = Id::unique("launcher_search");
         field_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                widgets::magnifier(ui, 22.0, BLACK);
+                widgets::magnifier(ui, 20.0, TEXT_MUTED);
                 let edit = TextEdit::singleline(&mut self.query.text)
                     .id(id)
                     .hint_text("Search")
-                    .font(egui::FontId::new(20.0, black_family()))
+                    .font(egui::FontId::new(18.0, semibold_family()))
                     .frame(Frame::NONE)
                     .desired_width(ui.available_width());
                 let response = ui.add(edit);
@@ -139,9 +132,8 @@ impl App {
     fn launcher_rows(&mut self, ui: &mut Ui, visible: usize) {
         let height = ROWS as f32 * ROW_HEIGHT;
         if visible == 0 {
-            Frame::new().fill(WHITE).stroke(Stroke::new(2.5, BLACK)).show(ui, |ui| {
-                ui.set_min_size(egui::vec2(ui.available_width(), height - 5.0));
-                ui.centered_and_justified(|ui| ui.label(heavy(self.empty_text(), 20.0, BLACK)));
+            ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                ui.centered_and_justified(|ui| ui.label(semibold(self.empty_text(), 18.0, TEXT_MUTED)));
             });
             return;
         }
@@ -152,22 +144,22 @@ impl App {
         for index in 0..ROWS {
             let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
             let selected = self.core.launcher_sel == index && index < visible;
-            ui.painter().rect_filled(rect, 0.0, if selected { BLUE } else { WHITE });
-            ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.5, BLACK), StrokeKind::Inside);
+            if selected {
+                ui.painter().rect_filled(rect, BUTTON_RADIUS + 1, SELECTED_FILL);
+            }
             let Some(item) = self.core.results.get(index).filter(|_| index < visible) else {
                 continue;
             };
-            let fg = if selected { WHITE } else { BLACK };
             let hit = filter.as_ref().and_then(|f| f.matcher.find(item.name()));
             let mut child = ui.new_child(
-                UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 2.0))).layout(Layout::left_to_right(Align::Center)),
+                UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10.0, 2.0))).layout(Layout::left_to_right(Align::Center)),
             );
             badge(&mut child, item.attrs, item.name());
             child.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let font = egui::FontId::new(15.0, egui::FontFamily::Proportional);
-                ui.add(egui::Label::new(highlight_job(item.name(), hit, &font, fg)).truncate());
-                let dir = RichText::new(item.dir()).font(egui::FontId::new(12.0, semibold_family())).color(fg);
+                ui.add(egui::Label::new(highlight_job(item.name(), hit, &font, TEXT)).truncate());
+                let dir = RichText::new(item.dir()).size(12.0).color(TEXT_MUTED);
                 ui.add(egui::Label::new(dir).truncate());
             });
             if response.clicked() {
@@ -187,9 +179,8 @@ impl App {
     }
 
     fn launcher_footer(&mut self, ui: &mut Ui) {
-        Frame::new().fill(YELLOW).stroke(Stroke::new(2.5, BLACK)).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Enter open | Ctrl+Enter reveal").size(14.0));
-        });
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, theme::LINE);
+        ui.label(semibold("Enter open | Ctrl+Enter reveal", 13.0, TEXT_MUTED));
     }
 }
