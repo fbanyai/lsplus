@@ -6,7 +6,7 @@
 
 - [ ] GUI: the first query late in a slow index load can stop the worker for some seconds (saved-up lookup time, no cancel check without a match). From the code, not seen.
 - [ ] Run `cargo test -p lsplus --lib elevation` from an elevated terminal. `elevation_matches_fsutil` (`src/ntfs/sys.rs`) passed only in the non-elevated case.
-- [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted. Also a search during the index load (no cache file): the user saw the rows arrive at once; still to check: the change to the complete list, the selection kept, Move and Delete disabled.
+- [ ] Check the GUI by hand in MFT mode (elevated): index load, live search, journal updates, sorts, a scope change inside one volume and to another volume, a scope folder that is deleted.
 - [ ] Launcher: Enter during the index load, before the first row arrives, is lost and not deferred.
 - [ ] Low value: select all above the limit, together with a refused sort, shows only the sort message.
 - [ ] Measure a GUI search with a size or time filter and no name pattern during the index load. It reads the metadata of each candidate two times and can make the load much slower (not measured).
@@ -54,6 +54,7 @@
 - Checks: lint clean, 347 tests pass. Run by the user, elevated: the new test passed (2,431 folders equal to the scan). First `*.md` match on `C:\`: 9.2 s and 1,564,672 entries before, 30 ms and 8,192 entries after. In the GUI, the rows came at once during the load. The full `*.md` scan took 9.1 s to `$null` and 8.8 s to the terminal, so the terminal output does not slow it. One earlier run took 18.7 s; it did not occur again.
 - README: a "Live results" section, the measured times of `C:`, and the MFT test description back below its command.
 - After the merge (pull request #1), the user ran all 8 elevated tests on the final code: 8 passed (410 s). The user then approved the release `v0.2.0`.
+- `v0.2.0` is public, with written release notes. The user checked the search during the index load on screen with this version: the rows arrive, the complete list replaces them, the selection stays, Move and Delete are disabled during the load.
 
 ### 2026-12-28 (5) - Live results in the CLI and the GUI
 
