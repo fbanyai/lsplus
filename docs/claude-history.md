@@ -53,6 +53,7 @@
 - The MFT tests now fail at once without elevation (`eedeb59`). Before, a test with a second thread did not end.
 - Checks: lint clean, 347 tests pass. Run by the user, elevated: the new test passed (2,431 folders equal to the scan). First `*.md` match on `C:\`: 9.2 s and 1,564,672 entries before, 30 ms and 8,192 entries after. In the GUI, the rows came at once during the load. The full `*.md` scan took 9.1 s to `$null` and 8.8 s to the terminal, so the terminal output does not slow it. One earlier run took 18.7 s; it did not occur again.
 - README: a "Live results" section, the measured times of `C:`, and the MFT test description back below its command.
+- After the merge (pull request #1), the user ran all 8 elevated tests on the final code: 8 passed (410 s). The user then approved the release `v0.2.0`.
 
 ### 2026-12-28 (5) - Live results in the CLI and the GUI
 
