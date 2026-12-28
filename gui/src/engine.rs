@@ -203,6 +203,12 @@ fn scope_superseded(queue: &VecDeque<Request>) -> bool {
     queue.iter().any(|r| matches!(r, Request::SetScope { .. }))
 }
 
+/// `true` when a request waits that makes a new match list or a new order. A `Rows` request in
+/// hand is then for rows that nobody will show: the worker skips it and does not read metadata.
+fn rows_superseded(queue: &VecDeque<Request>) -> bool {
+    queue.iter().any(|r| matches!(r, Request::SetScope { .. } | Request::Search { .. } | Request::Sort { .. }))
+}
+
 /// A refresh that applied records, rebuilt, or failed can renumber the entries. Then the match
 /// list and the scope are dropped.
 fn apply_refresh(refresh: &anyhow::Result<Refresh>, list: &mut MatchList, scope: &mut ScopeTracker) {
@@ -307,7 +313,7 @@ fn run(requests: &Receiver<Request>, emit: &dyn Fn(Event)) {
                 }
                 emit(Event::Sorted { gen, view: m.list.view, skipped });
             }
-            (Request::Rows { view, indices }, Some(Backend::Mft(m))) if m.list.accepts_rows(view) => {
+            (Request::Rows { view, indices }, Some(Backend::Mft(m))) if m.list.accepts_rows(view) && !rows_superseded(&queue) => {
                 emit(Event::Rows { view, rows: rows(m, &indices) });
             }
             (Request::DiskChanged, Some(Backend::Mft(m))) => m.last_refresh = None,
@@ -607,6 +613,20 @@ mod tests {
         assert!(scope_superseded(&queue));
         queue.pop_front();
         assert!(!scope_superseded(&queue), "the last one runs");
+    }
+
+    #[test]
+    fn a_rows_request_is_skipped_when_a_search_a_sort_or_a_scope_waits() {
+        let mut queue: VecDeque<Request> = VecDeque::new();
+        assert!(!rows_superseded(&queue));
+        queue.push_back(rows_request());
+        queue.push_back(Request::DiskChanged);
+        assert!(!rows_superseded(&queue), "other rows requests do not stop this one");
+        queue.push_back(Request::Sort { gen: 1, sort: Sort { key: crate::results::SortKey::Name, ascending: true } });
+        assert!(rows_superseded(&queue));
+        queue.clear();
+        queue.push_back(set_scope(2));
+        assert!(rows_superseded(&queue));
     }
 
     fn volume(root: &str, serial: u32) -> VolumeInfo {

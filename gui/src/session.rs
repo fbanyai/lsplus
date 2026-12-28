@@ -18,9 +18,13 @@ pub struct Message {
     pub error: bool,
 }
 
-/// "Select all" asks the worker for the rows in parts of this size, so that it can answer
-/// between the parts.
+/// "Select all" asks the worker for the rows in parts of this size. The worker drops the parts
+/// that still wait when a new search, sort or scope arrives.
 const ROWS_PART: usize = 5_000;
+
+fn select_all_limit_message() -> String {
+    format!("Select all works for {} matches or fewer", crate::format::group_thousands(SORT_LIMIT as u64))
+}
 
 pub enum Phase {
     /// The worker picks the engine and loads the index.
@@ -232,8 +236,14 @@ impl Session {
             Event::WalkItems { gen, items, total } => {
                 if gen == self.generation {
                     if self.selection.is_all() {
-                        for item in items.iter().take(SORT_LIMIT.saturating_sub(self.results.shown)) {
-                            self.selection.add(item);
+                        if self.results.shown + items.len() > SORT_LIMIT {
+                            // The members stay, but the box must not say "all" any more.
+                            self.selection.end_all();
+                            self.error(select_all_limit_message());
+                        } else {
+                            for item in &items {
+                                self.selection.add(item);
+                            }
                         }
                     }
                     self.results.push_items(items, total);
@@ -459,7 +469,7 @@ impl Session {
             return;
         }
         if shown > SORT_LIMIT {
-            self.error(format!("Select all works for {} matches or fewer", crate::format::group_thousands(SORT_LIMIT as u64)));
+            self.error(select_all_limit_message());
             return;
         }
         self.selection.begin_all();
@@ -987,6 +997,23 @@ mod tests {
         s.outbox.clear();
         s.toggle_all();
         assert_eq!(s.outbox.len(), 3, "the rows are asked for in parts");
+    }
+
+    #[test]
+    fn select_all_in_a_walk_takes_the_later_items_up_to_the_limit() {
+        let q = query("a");
+        let mut s = Session::new(1);
+        s.on_event(Event::Ready { scope_id: 1, kind: Kind::Walk, entries: 0, journal_active: true }, &q);
+        s.start_search(&q);
+        let gen = s.generation;
+        let items = |from: usize, count: usize| -> Vec<Item> { (from..from + count).map(|i| item(&format!(r"C:\f{i}"), 1)).collect() };
+        s.on_event(Event::WalkItems { gen, items: items(0, 2), total: 2 }, &q);
+        s.toggle_all();
+        s.on_event(Event::WalkItems { gen, items: items(2, 3), total: 5 }, &q);
+        assert!(s.all_selected() && s.selection.len() == 5);
+        s.on_event(Event::WalkItems { gen, items: items(5, SORT_LIMIT), total: SORT_LIMIT as u64 + 5 }, &q);
+        assert!(!s.all_selected() && s.selection.len() == 5, "past the limit the box is clear and the members stay");
+        assert!(s.message.as_ref().is_some_and(|m| m.text.starts_with("Select all works for")));
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub struct Selection {
     anchor: Option<usize>,
     /// "Select all" is in effect: each row that the worker sends later joins the selection.
     all: bool,
+    /// Goes up with each change of the members, so that the summary text is built only then.
+    revision: u64,
 }
 
 impl Selection {
@@ -55,6 +57,17 @@ impl Selection {
         self.members.clear();
         self.anchor = None;
         self.all = false;
+        self.revision += 1;
+    }
+
+    /// Ends "select all" and keeps the members.
+    pub fn end_all(&mut self) {
+        self.all = false;
+    }
+
+    /// A number that is different after each change of the members.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Starts "select all". The caller adds the rows that are loaded, and the later ones on arrival.
@@ -80,6 +93,7 @@ impl Selection {
     /// A plain click: the row becomes the only member, and the start of a range.
     pub fn select_only(&mut self, index: usize, item: &Item) {
         self.all = false;
+        self.revision += 1;
         self.members.clear();
         self.add(item);
         self.anchor = Some(index);
@@ -87,12 +101,14 @@ impl Selection {
 
     /// The entry joins the selection.
     pub fn add(&mut self, item: &Item) {
+        self.revision += 1;
         self.members.insert(item.path.clone(), Member::of(item));
     }
 
     /// A Ctrl+click: the row joins the selection, or leaves it. It becomes the start of a range.
     pub fn toggle(&mut self, index: usize, item: &Item) {
         self.all = false;
+        self.revision += 1;
         if self.members.remove(&item.path).is_none() {
             self.members.insert(item.path.clone(), Member::of(item));
         }
@@ -104,6 +120,7 @@ impl Selection {
     /// gives `None`) is skipped. Without an anchor, the range is only `index`.
     pub fn select_range<'a>(&mut self, index: usize, keep: bool, row: impl Fn(usize) -> Option<&'a Item>) {
         self.all = false;
+        self.revision += 1;
         if !keep {
             self.members.clear();
         }
@@ -555,6 +572,31 @@ mod tests {
             }
             assert!(!s.is_all(), "case {end}");
         }
+    }
+
+    #[test]
+    fn each_change_of_the_members_gives_a_new_revision() {
+        let rows = rows();
+        let a = rows[0].as_ref().unwrap();
+        let get = |i: usize| rows.get(i).and_then(Option::as_ref);
+        let mut s = Selection::default();
+        let mut seen = vec![s.revision()];
+        let mut step = |s: &mut Selection, change: &dyn Fn(&mut Selection)| {
+            change(s);
+            assert!(!seen.contains(&s.revision()));
+            seen.push(s.revision());
+        };
+        step(&mut s, &|s| s.toggle(0, a));
+        step(&mut s, &|s| s.toggle(0, a));
+        step(&mut s, &|s| s.select_only(0, a));
+        step(&mut s, &|s| s.add(rows[1].as_ref().unwrap()));
+        step(&mut s, &|s| s.select_range(4, false, get));
+        step(&mut s, &|s| s.clear());
+        let before = s.revision();
+        s.begin_all();
+        s.end_all();
+        s.forget_anchor();
+        assert_eq!(s.revision(), before, "no member changed");
     }
 
     #[test]
