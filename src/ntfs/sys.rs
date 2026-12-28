@@ -9,8 +9,12 @@ use std::process::Command;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND, FILETIME, SYSTEMTIME};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
     STD_OUTPUT_HANDLE,
@@ -21,8 +25,11 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime,
 };
-use windows::Win32::UI::Shell::{SHFileOperationW, ShellExecuteW, SHFILEOPSTRUCTW};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::Shell::{
+    SHFileOperationW, SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_LINKOVERLAY, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL};
 
 use super::error::NtfsError;
 use super::handle::OwnedHandle;
@@ -319,6 +326,114 @@ pub fn fixed_drives() -> Vec<String> {
             unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) == DRIVE_FIXED }
         })
         .collect()
+}
+
+/// The pixels of an icon: rows from the top, four bytes per pixel, straight (not premultiplied) alpha.
+pub struct IconImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// The shell icon for the type of an entry. `attrs` are the file attributes; a link gets the
+/// shortcut arrow. `size` is the wanted width in pixels: up to 16 gives the small system icon,
+/// more gives the large one. `name` is a bare name such as `file.pdf`. A name with a path gives
+/// `None`: for a full path the shell can read the entry (an `.ico` file gave its own picture).
+pub fn type_icon(name: &str, attrs: u32, size: u32) -> Option<IconImage> {
+    if name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let name = wide(OsStr::new(name));
+    let kind = if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    let mut flags = SHGFI_ICON | SHGFI_USEFILEATTRIBUTES;
+    flags |= if size <= 16 { SHGFI_SMALLICON } else { SHGFI_LARGEICON };
+    if attrs & crate::index::attr::REPARSE_POINT != 0 {
+        flags |= SHGFI_LINKOVERLAY;
+    }
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: `name` is a live, NUL-terminated wide string. `info` is a live, writable structure
+    // and its size is passed. The name has no path, and `SHGFI_USEFILEATTRIBUTES` makes the shell
+    // use the name and `kind` in place of an entry on the disk.
+    let done = unsafe { SHGetFileInfoW(PCWSTR(name.as_ptr()), kind, Some(&mut info), size_of::<SHFILEINFOW>() as u32, flags) };
+    if done == 0 || info.hIcon.is_invalid() {
+        return None;
+    }
+    let image = icon_pixels(info.hIcon);
+    // SAFETY: the shell gave this icon to the caller, and it is destroyed only here. A failure
+    // leaves nothing to do.
+    let _ = unsafe { DestroyIcon(info.hIcon) };
+    image
+}
+
+/// Reads the pixels of a live icon. A monochrome icon has no color bitmap and gives `None`.
+fn icon_pixels(icon: HICON) -> Option<IconImage> {
+    let mut info = ICONINFO::default();
+    // SAFETY: `icon` is a live icon and `info` is a live, writable structure.
+    unsafe { GetIconInfo(icon, &mut info) }.ok()?;
+    let image = bitmap_pixels(info.hbmColor, info.hbmMask);
+    for bitmap in [info.hbmColor, info.hbmMask] {
+        if !bitmap.is_invalid() {
+            // SAFETY: `GetIconInfo` made this bitmap for the caller, and no device context holds it.
+            let _ = unsafe { DeleteObject(bitmap) };
+        }
+    }
+    image
+}
+
+fn bitmap_pixels(color: HBITMAP, mask: HBITMAP) -> Option<IconImage> {
+    if color.is_invalid() {
+        return None;
+    }
+    let mut size = BITMAP::default();
+    // SAFETY: `color` is a live bitmap. `size` is a live, writable BITMAP and its size is passed.
+    let read = unsafe { GetObjectW(color, size_of::<BITMAP>() as i32, Some(std::ptr::from_mut(&mut size).cast::<c_void>())) };
+    if read == 0 || size.bmWidth <= 0 || size.bmHeight <= 0 {
+        return None;
+    }
+    let (width, height) = (size.bmWidth, size.bmHeight);
+    // SAFETY: a memory device context has no preconditions. It is deleted below.
+    let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        return None;
+    }
+    let pixels = dib_bits(dc, color, width, height).zip(dib_bits(dc, mask, width, height));
+    // SAFETY: `dc` was created above and is not used after this call.
+    let _ = unsafe { DeleteDC(dc) };
+    let (mut rgba, mask) = pixels?;
+    // An icon with no alpha channel reads as fully transparent. Its mask says what to show:
+    // a white mask pixel is transparent.
+    let has_alpha = rgba.chunks_exact(4).any(|p| p[3] != 0);
+    for (pixel, mask) in rgba.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+        pixel.swap(0, 2);
+        if !has_alpha {
+            pixel[3] = if mask[0] == 0 { u8::MAX } else { 0 };
+        }
+    }
+    Some(IconImage { width: width as u32, height: height as u32, rgba })
+}
+
+/// The bitmap as 32-bit BGRA rows from the top.
+fn dib_bits(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // A negative height asks for the top row first.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bytes = vec![0u8; width as usize * height as usize * 4];
+    // SAFETY: `dc` and `bitmap` are live. `bytes` holds `height` rows of `width` 32-bit pixels,
+    // which is what `info` asks for. A 32-bit `BI_RGB` read writes no color table.
+    let lines = unsafe {
+        GetDIBits(dc, bitmap, 0, height as u32, Some(bytes.as_mut_ptr().cast::<c_void>()), &mut info, DIB_RGB_COLORS)
+    };
+    (lines == height).then_some(bytes)
 }
 
 /// The path in the form that the shell reads. `ShellExecuteW` and Explorer do not read the
@@ -625,6 +740,30 @@ mod tests {
         let t = CivilTime { year: 2026, month: 13, day: 1, hour: 0, minute: 0, second: 0 };
         assert_eq!(local_to_filetime(t), None);
         assert_eq!(filetime_to_local(-1), None);
+    }
+
+    #[test]
+    fn type_icons_need_no_file_on_disk_and_have_visible_pixels() {
+        use crate::index::attr;
+
+        let missing = "lsplus-no-such-file.txt";
+        assert!(!Path::new(missing).exists());
+        for path in [r"Z:\no\such\missing.txt", "dir/file.txt", "C:file.txt"] {
+            assert!(type_icon(path, attr::ARCHIVE, 16).is_none(), "{path}: a name with a path is refused");
+        }
+        let cases = [
+            ("file.txt", attr::ARCHIVE, 16),
+            (missing, attr::ARCHIVE, 16),
+            ("folder", attr::DIRECTORY, 16),
+            ("folder", attr::DIRECTORY, 32),
+            ("link", attr::DIRECTORY | attr::REPARSE_POINT, 16),
+        ];
+        for (name, attrs, size) in cases {
+            let icon = type_icon(name, attrs, size).unwrap_or_else(|| panic!("no icon for {name} at {size}"));
+            assert!(icon.width > 0 && icon.height == icon.width, "{name}: {}x{}", icon.width, icon.height);
+            assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize, "{name}");
+            assert!(icon.rgba.chunks_exact(4).any(|p| p[3] != 0), "{name}: fully transparent");
+        }
     }
 
     #[test]

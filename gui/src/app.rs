@@ -13,6 +13,7 @@ use lsplus::output::Item;
 use crate::args::StartArgs;
 use crate::config::{self, Config};
 use crate::engine::{Engine, Event, Kind, Request};
+use crate::icons::Icons;
 use crate::instance::{Guard, Message as InstanceMessage};
 use crate::launcher::Launcher;
 use crate::query::QueryState;
@@ -51,6 +52,9 @@ pub struct App {
     local_sender: Sender<Event>,
     pub(crate) elevated: bool,
     pub(crate) launcher: Launcher,
+    pub(crate) icons: Icons,
+    /// The text of the selection bar, with the selection revision that it is for.
+    pub(crate) selection_text: Option<(u64, String)>,
     tray: Tray,
     quitting: bool,
     /// The lock of the one running GUI. `None` when the lock cannot be used.
@@ -120,6 +124,8 @@ impl App {
             local_sender,
             elevated: is_elevated(),
             launcher: Launcher::default(),
+            icons: Icons::default(),
+            selection_text: None,
             tray,
             quitting: false,
             instance,

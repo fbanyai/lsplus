@@ -1,10 +1,10 @@
-//! Fluent widgets: rounded pills, soft borders, accent buttons and painted type tiles.
+//! Fluent widgets: rounded pills, soft borders, accent buttons and the fallback type tiles.
 
 use std::ops::Range;
 
 use eframe::egui::{
-    self, text::LayoutJob, Color32, CursorIcon, FontId, Frame, Margin, Painter, Rect, Response, RichText, Sense, Shape, Stroke,
-    TextFormat, Ui,
+    self, text::LayoutJob, Align, Color32, CursorIcon, FontId, Frame, Margin, Painter, Pos2, Rect, Response, RichText, Sense,
+    Shape, Stroke, TextFormat, Ui,
 };
 use lsplus::filter::{entry_type, extension, EntryType};
 
@@ -74,10 +74,18 @@ pub fn button(ui: &mut Ui, text: &str, kind: ButtonKind) -> Response {
     .inner
 }
 
+/// A small chevron around `c` that points up or down.
+pub fn paint_chevron(painter: &Painter, c: Pos2, up: bool, color: Color32) {
+    let tip = if up { -2.0 } else { 2.0 };
+    let stroke = Stroke::new(1.3, color);
+    painter.line_segment([c + egui::vec2(-4.0, -tip), c + egui::vec2(0.0, tip)], stroke);
+    painter.line_segment([c + egui::vec2(0.0, tip), c + egui::vec2(4.0, -tip)], stroke);
+}
+
 /// A pill that opens a menu. `arrow` adds a chevron.
 pub fn menu_pill<R>(ui: &mut Ui, label: &str, arrow: bool, content: impl FnOnce(&mut Ui) -> R) -> Response {
     let text = if arrow { format!("{label}    ") } else { label.to_string() };
-    let button = egui::Button::new(RichText::new(text).color(TEXT))
+    let button = egui::Button::new(semibold(text, 14.0, TEXT))
         .fill(CHIP_FILL)
         .stroke(theme::line())
         .corner_radius(PILL_RADIUS)
@@ -85,9 +93,7 @@ pub fn menu_pill<R>(ui: &mut Ui, label: &str, arrow: bool, content: impl FnOnce(
     let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, content);
     if arrow {
         let c = egui::pos2(response.rect.right() - 16.0, response.rect.center().y);
-        let stroke = Stroke::new(1.5, TEXT);
-        ui.painter().line_segment([c + egui::vec2(-4.0, -2.0), c + egui::vec2(0.0, 2.0)], stroke);
-        ui.painter().line_segment([c + egui::vec2(0.0, 2.0), c + egui::vec2(4.0, -2.0)], stroke);
+        paint_chevron(ui.painter(), c, false, TEXT);
     }
     response
 }
@@ -104,9 +110,10 @@ pub fn paint_magnifier(painter: &Painter, rect: Rect, color: Color32) {
 }
 
 /// The magnifier icon as a widget.
-pub fn magnifier(ui: &mut Ui, size: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    paint_magnifier(ui.painter(), rect, color);
+pub fn magnifier(ui: &mut Ui, size: f32, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), Sense::click());
+    paint_magnifier(ui.painter(), rect, if response.hovered() { ACCENT } else { color });
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// A small round "x" button. The caller reads the click from the response.
@@ -127,9 +134,11 @@ pub fn cross_button(ui: &mut Ui, size: f32) -> Response {
 pub fn chip(ui: &mut Ui, label: &str, value: Option<(&mut String, &str)>, focus: bool) -> bool {
     let mut removed = false;
     Frame::new().fill(CHIP_FILL).stroke(theme::line()).corner_radius(PILL_RADIUS).inner_margin(Margin::symmetric(12, 3)).show(ui, |ui| {
+        // The chip is as high as the other pills of its row.
+        ui.spacing_mut().interact_size.y = 24.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(semibold(label, 13.0, TEXT));
+            ui.label(semibold(label, 14.0, TEXT));
             if let Some((text, hint)) = value {
                 let edit = egui::TextEdit::singleline(text)
                     .id_salt(("chip", label))
@@ -165,7 +174,8 @@ pub fn toggle_group<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, options: 
                 } else if response.hovered() {
                     ui.painter().rect_filled(rect.shrink(3.0), PILL_RADIUS, theme::HOVER_FILL);
                 }
-                ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+                // Rounded down, as the labels of the pills beside the group are.
+                ui.painter().galley((rect.center() - galley.size() / 2.0).floor(), galley, color);
                 if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
                     *current = *value;
                 }
@@ -244,6 +254,8 @@ pub fn highlight_job(text: &str, hit: Option<Range<usize>>, font: &FontId, color
         } else {
             TextFormat { font_id: font.clone(), color, ..TextFormat::default() }
         };
+        // As for a plain label, so that the text sits on the same line as the other cells.
+        let format = TextFormat { valign: Align::Center, ..format };
         job.append(segment.text, 0.0, format);
     }
     job

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, epaint::Shadow, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, TextStyle,
+    self, epaint::text::FontTweak, epaint::Shadow, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
+    Stroke, TextStyle,
 };
 
 /// The accent blue: the mode switch, the match text, the search border and the main button.
@@ -27,8 +28,8 @@ pub const CHIP_FILL: Color32 = Color32::from_rgb(0xEE, 0xF4, 0xFC);
 pub const SELECTED_FILL: Color32 = Color32::from_rgb(0xCF, 0xE3, 0xF8);
 /// The fill of a row under the pointer.
 pub const HOVER_FILL: Color32 = Color32::from_rgb(0xE6, 0xEF, 0xFA);
-/// The fill of every second row.
-const STRIPE_FILL: Color32 = Color32::from_rgb(0xF0, 0xF5, 0xFB);
+/// The fill of every second row: very faint.
+pub const STRIPE_FILL: Color32 = Color32::from_rgb(0xF2, 0xF6, 0xFC);
 /// The red of a pdf tile, an error text and the Delete button.
 pub const RED: Color32 = Color32::from_rgb(0xD1, 0x34, 0x38);
 /// The green of a spreadsheet tile.
@@ -51,6 +52,8 @@ pub const FIELD_RADIUS: u8 = 8;
 pub const BUTTON_RADIUS: u8 = 5;
 /// Width of the search field border.
 pub const FIELD_BORDER: f32 = 2.0;
+/// The vertical shift of the Segoe UI glyphs, as a part of the font size. Negative is up.
+const SEGOE_Y_OFFSET: f32 = -0.1;
 
 /// A soft thin line.
 pub fn line() -> Stroke {
@@ -103,7 +106,9 @@ fn add_face(fonts: &mut FontDefinitions, dir: Option<&Path>, file: &str, name: &
     let Some(bytes) = dir.and_then(|d| std::fs::read(d.join(file)).ok()).filter(|b| is_font(b)) else {
         return false;
     };
-    fonts.font_data.insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+    // Segoe UI sits low in its line. The shift puts the text on the centre line of icons and marks.
+    let tweak = FontTweak { y_offset_factor: SEGOE_Y_OFFSET, ..FontTweak::default() };
+    fonts.font_data.insert(name.to_string(), Arc::new(FontData::from_owned(bytes).tweak(tweak)));
     true
 }
 
@@ -131,6 +136,10 @@ fn visuals() -> egui::Visuals {
     v.window_fill = WHITE;
     v.extreme_bg_color = WHITE;
     v.faint_bg_color = STRIPE_FILL;
+    // The table paints its fills cell by cell, with square ends. The view paints the rows itself.
+    v.table.striped = false;
+    v.table.selected_row_fill = Some(Color32::TRANSPARENT);
+    v.table.hovered_row_fill = Some(Color32::TRANSPARENT);
     v.hyperlink_color = ACCENT;
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(BUTTON_RADIUS + 1);
@@ -165,14 +174,13 @@ fn visuals() -> egui::Visuals {
     w.open.bg_stroke = line();
     w.open.fg_stroke = Stroke::new(1.0, TEXT);
 
-    v.table.striped = true;
     v.table.header_fill = Color32::TRANSPARENT;
-    v.table.selected_row_fill = Some(SELECTED_FILL);
-    v.table.hovered_row_fill = Some(HOVER_FILL);
     v.table.outer_stroke = Stroke::NONE;
     v.table.header_stroke = line();
     v.table.row_stroke = Stroke::NONE;
     v.table.column_stroke = Stroke::NONE;
+    // No line between the columns until the pointer is on a column edge.
+    v.table.resize_stroke = Some(Stroke::new(1.0, Color32::TRANSPARENT));
     v.table.cell_margin = Margin::symmetric(8, 2);
     v
 }

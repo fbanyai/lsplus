@@ -6,6 +6,7 @@ mod args;
 mod config;
 mod engine;
 mod format;
+mod icons;
 mod instance;
 mod launcher;
 mod mft;
@@ -44,7 +45,9 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("lsplus")
             .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([760.0, 480.0])
+            // Below about 492 the table has no room and touches the selection bar: a double-click
+            // at the end of the last row then hits a button of the bar.
+            .with_min_inner_size([760.0, 520.0])
             .with_icon(Arc::new(tray::window_icon())),
         ..Default::default()
     };

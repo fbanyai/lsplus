@@ -3,13 +3,13 @@
 use eframe::egui::{
     self,
     text::{CCursor, CCursorRange},
-    Align, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, TextEdit, Ui, UiBuilder, ViewportBuilder, ViewportCommand,
+    Align, Align2, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, TextEdit, Ui, UiBuilder, ViewportBuilder, ViewportCommand,
     ViewportId,
 };
 
 use crate::app::App;
 use crate::theme::{self, semibold_family, BUTTON_RADIUS, SELECTED_FILL, TEXT, TEXT_MUTED, WHITE};
-use crate::widgets::{self, badge, cross_button, field_frame, highlight_job, semibold};
+use crate::widgets::{self, cross_button, field_frame, highlight_job, semibold};
 
 /// Results in the launcher.
 const ROWS: usize = 8;
@@ -105,12 +105,14 @@ impl App {
         let id = Id::unique("launcher_search");
         field_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                widgets::magnifier(ui, 20.0, TEXT_MUTED);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                widgets::paint_magnifier(ui.painter(), rect, TEXT_MUTED);
                 let edit = TextEdit::singleline(&mut self.query.text)
                     .id(id)
                     .hint_text("Search")
                     .font(egui::FontId::new(18.0, semibold_family()))
                     .frame(Frame::NONE)
+                    .align(Align2::LEFT_CENTER)
                     .desired_width(ui.available_width());
                 let response = ui.add(edit);
                 if self.launcher.focus_pending {
@@ -154,7 +156,7 @@ impl App {
             let mut child = ui.new_child(
                 UiBuilder::new().max_rect(rect.shrink2(egui::vec2(10.0, 2.0))).layout(Layout::left_to_right(Align::Center)),
             );
-            badge(&mut child, item.attrs, item.name());
+            self.icons.show(&mut child, item.attrs, item.name());
             child.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let font = egui::FontId::new(15.0, egui::FontFamily::Proportional);

@@ -1,6 +1,8 @@
 //! The main window.
 
-use eframe::egui::{self, Align, FontId, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, Shape, Stroke, TextEdit, Ui};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Frame, Id, Layout, Margin, Modifiers, RichText, Sense, Shape, Stroke, TextEdit, Ui,
+};
 use egui_extras::{Column, TableBuilder};
 use lsplus::filter::{now_filetime, EntryType};
 use lsplus::ntfs::sys::fixed_drives;
@@ -12,14 +14,22 @@ use crate::format::{elapsed, group_thousands, human_count};
 use crate::query::PatternMode;
 use crate::results::SortKey;
 use crate::session::{Phase, SearchState};
-use crate::theme::{self, semibold_family, ACCENT, RED, SURFACE, TEXT, TEXT_MUTED, WHITE};
+use crate::theme::{
+    self, semibold_family, ACCENT, HOVER_FILL, RED, SELECTED_FILL, STRIPE_FILL, SURFACE, TEXT, TEXT_MUTED, WHITE,
+};
 use crate::widgets::{
-    self, badge, button, chip, cross_button, field_frame, highlight_job, menu_pill, semibold, toggle_group, ButtonKind,
+    self, button, chip, cross_button, field_frame, highlight_job, menu_pill, paint_chevron, semibold, toggle_group, ButtonKind,
 };
 
-const ROW_HEIGHT: f32 = 32.0;
+const ROW_HEIGHT: f32 = 28.0;
 const HEADER_HEIGHT: f32 = 32.0;
 const SCOPE_LABEL_MAX: usize = 26;
+/// The size of the clear mark in the search field.
+const CLEAR_SIZE: f32 = 22.0;
+/// Extra space at the left of the Name column, so that its content is clear of the row end.
+const NAME_INDENT: f32 = 6.0;
+/// Corner radius of a row fill.
+const ROW_RADIUS: u8 = 6;
 
 /// The scope text for the scope button: long paths keep their end.
 fn scope_label(scope: &str) -> String {
@@ -37,10 +47,10 @@ impl App {
         egui::Panel::top("title").frame(title).show_separator_line(false).show(ui, |ui| self.title_bar(ui));
         let status = Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(16, 8));
         egui::Panel::bottom("status").frame(status).show(ui, |ui| self.status_bar(ui));
-        if !self.core.selection.is_empty() {
-            let summary = Frame::new().fill(WHITE).inner_margin(Margin::symmetric(16, 8));
-            egui::Panel::bottom("selection").frame(summary).show(ui, |ui| self.selection_bar(ui));
-        }
+        // The bar is always there: a bar that appears on the first click of a double-click would
+        // move under the pointer, and the second click would hit one of its buttons.
+        let summary = Frame::new().fill(WHITE).inner_margin(Margin::symmetric(16, 8));
+        egui::Panel::bottom("selection").frame(summary).show(ui, |ui| self.selection_bar(ui));
         let body = Frame::new().fill(SURFACE).inner_margin(Margin { left: 16, right: 16, top: 0, bottom: 8 });
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
             self.search_row(ui);
@@ -52,7 +62,7 @@ impl App {
 
     fn title_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            widgets::wordmark(ui, 26.0, 17.0);
+            widgets::wordmark(ui, 26.0, 18.0);
             if !self.elevated {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let restart = button(ui, "Restart as administrator", ButtonKind::Primary);
@@ -68,13 +78,10 @@ impl App {
         ui.horizontal(|ui| {
             let id = Id::unique("main_search");
             let focused = ui.memory(|m| m.has_focus(id));
-            let button_width = 84.0;
-            // The field frame: borders, margins, the magnifier, the clear mark and the gaps between them.
-            let field_extra = 96.0;
-            let field_width = ui.available_width() - button_width - ui.spacing().item_spacing.x - field_extra;
             field_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    widgets::magnifier(ui, 20.0, TEXT_MUTED);
+                    // The mouse way to start a search: walk mode searches only on a command.
+                    let search = widgets::magnifier(ui, 20.0, TEXT_MUTED).on_hover_text("Search").clicked();
                     if focused {
                         self.search_keys(ui);
                     }
@@ -83,20 +90,23 @@ impl App {
                         .hint_text("Search")
                         .font(FontId::new(18.0, semibold_family()))
                         .frame(Frame::NONE)
-                        .desired_width(field_width);
+                        .align(Align2::LEFT_CENTER)
+                        // The field takes all the width but the room for the clear mark.
+                        .desired_width(ui.available_width() - CLEAR_SIZE - ui.spacing().item_spacing.x);
                     let response = ui.add(edit);
                     if self.focus_search {
                         response.request_focus();
                         self.focus_search = false;
                     }
-                    if cross_button(ui, 22.0).on_hover_text("Clear").clicked() {
+                    if cross_button(ui, CLEAR_SIZE).on_hover_text("Clear").clicked() {
                         self.query.text.clear();
+                    }
+                    // Not while the engine loads: a search then has no result set to fill.
+                    if search && self.kind().is_some() {
+                        self.start_search();
                     }
                 });
             });
-            if button(ui, "Search", ButtonKind::Primary).on_hover_text("Search").clicked() {
-                self.start_search();
-            }
         });
     }
 
@@ -235,7 +245,7 @@ impl App {
             // The header stays. The text sits in the body below it.
             let at = egui::pos2(area.center().x, area.top() + HEADER_HEIGHT + 70.0);
             let font = FontId::new(18.0, semibold_family());
-            ui.painter().text(at, egui::Align2::CENTER_CENTER, self.empty_text(), font, TEXT_MUTED);
+            ui.painter().text(at, Align2::CENTER_CENTER, self.empty_text(), font, TEXT_MUTED);
         }
     }
 
@@ -250,6 +260,8 @@ impl App {
         let some_selected = !self.core.selection.is_empty();
         let mut toggle_all = false;
         let now = now_filetime();
+        // A row fill covers all the columns, so it cannot be painted cell by cell.
+        let table_x = ui.available_rect_before_wrap().x_range();
         let mut builder = TableBuilder::new(ui)
             .id_salt("results")
             .sense(Sense::click())
@@ -269,6 +281,7 @@ impl App {
         let mut from_menu = false;
         let mut menu_opened = None;
         let results = &self.core.results;
+        let icons = &mut self.icons;
         let selection = &self.core.selection;
         let restricted = &self.restricted;
         builder
@@ -276,6 +289,7 @@ impl App {
                 for key in [SortKey::Name, SortKey::Path, SortKey::Size, SortKey::Modified] {
                     let (_, response) = header.col(|ui| {
                         if key == SortKey::Name {
+                            ui.add_space(NAME_INDENT);
                             let hint = if all_selected { "Clear the selection" } else { "Select all" };
                             toggle_all |= select_box(ui, all_selected, some_selected).on_hover_text(hint).clicked();
                         }
@@ -292,11 +306,13 @@ impl App {
                     visible.push(index);
                     let is_cursor = selected == Some(index);
                     let is_selected = results.get(index).is_some_and(|item| selection.contains(&item.path));
-                    row.set_selected(is_selected);
+                    // The place for the row fill, below the content of the row.
+                    let mut fill = None;
                     match results.get(index) {
                         Some(item) => {
                             let hit = filter.as_ref().and_then(|f| f.matcher.find(item.name()));
                             row.col(|ui| {
+                                fill = Some((ui.painter().clone(), ui.painter().add(Shape::Noop)));
                                 if is_cursor {
                                     // The keyboard cursor: a thin accent bar at the left edge of the row.
                                     let cell = ui.max_rect();
@@ -306,7 +322,8 @@ impl App {
                                     );
                                     ui.painter().rect_filled(bar, 2.0, ACCENT);
                                 }
-                                badge(ui, item.attrs, item.name());
+                                ui.add_space(NAME_INDENT);
+                                icons.show(ui, item.attrs, item.name());
                                 let font = FontId::new(14.0, egui::FontFamily::Proportional);
                                 ui.add(egui::Label::new(highlight_job(item.name(), hit, &font, TEXT)).truncate());
                             });
@@ -317,9 +334,7 @@ impl App {
                                 action = Some((index, RowAction::OpenFolder));
                             }
                             row.col(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(secondary(&size_text(item)));
-                                });
+                                ui.label(secondary(&size_text(item)));
                             });
                             row.col(|ui| {
                                 ui.label(secondary(&time_text(item, now)));
@@ -332,6 +347,16 @@ impl App {
                         }
                     }
                     let response = row.response();
+                    if let Some((mut painter, slot)) = fill {
+                        if let Some(color) = row_fill(is_selected, response.hovered(), index) {
+                            // Half a point at the top and the bottom leaves a gap between two rows.
+                            let x = table_x.intersection(response.rect.x_range());
+                            let rect = egui::Rect::from_x_y_ranges(x, response.rect.y_range()).shrink2(egui::vec2(0.0, 0.5));
+                            let clip = egui::Rect::from_x_y_ranges(x, painter.clip_rect().y_range());
+                            painter.set_clip_rect(clip);
+                            painter.set(slot, egui::epaint::RectShape::filled(rect, ROW_RADIUS, color));
+                        }
+                    }
                     if response.clicked() {
                         clicked = Some(index);
                     }
@@ -406,13 +431,24 @@ impl App {
 
     /// The summary of the selected rows, with the batch buttons.
     fn selection_bar(&mut self, ui: &mut Ui) {
-        let restricted = self.core.selection.restricted_count(&self.restricted);
-        let text = self.core.selection.summary().text(restricted);
-        let file_ops = self.file_op_enabled();
+        let selection = &self.core.selection;
+        let some = !selection.is_empty();
+        // The text reads each member: build it only when the selection changes.
+        let revision = selection.revision();
+        if self.selection_text.as_ref().map(|(r, _)| *r) != Some(revision) {
+            let text = if some {
+                selection.summary().text(selection.restricted_count(&self.restricted))
+            } else {
+                "No selection".to_string()
+            };
+            self.selection_text = Some((revision, text));
+        }
+        let text = self.selection_text.as_ref().map(|(_, text)| text.clone()).unwrap_or_default();
+        let file_ops = self.file_op_enabled() && some;
         ui.horizontal(|ui| {
-            ui.label(semibold(text, 14.0, TEXT));
+            ui.label(semibold(text, 14.0, if some { TEXT } else { TEXT_MUTED }));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if button(ui, "Clear", ButtonKind::Secondary).clicked() {
+                if ui.add_enabled_ui(some, |ui| button(ui, "Clear", ButtonKind::Secondary)).inner.clicked() {
                     self.core.selection.clear();
                 }
                 ui.add_enabled_ui(file_ops, |ui| {
@@ -460,7 +496,7 @@ impl App {
                 if n > 0 {
                     bar(ui);
                 }
-                ui.label(RichText::new(part).size(13.0).color(TEXT_MUTED));
+                ui.label(RichText::new(part).size(14.0).color(TEXT));
             }
             if let Some(message) = &self.core.message {
                 bar(ui);
@@ -496,6 +532,18 @@ fn text_chip(ui: &mut Ui, label: &str, hint: &str, slot: &mut Option<String>, fo
 
 fn secondary(text: &str) -> RichText {
     RichText::new(text).color(TEXT)
+}
+
+/// The fill of a row: the selection wins over the pointer, and the pointer over the stripe of
+/// every second row.
+fn row_fill(selected: bool, hovered: bool, index: usize) -> Option<Color32> {
+    if selected {
+        Some(SELECTED_FILL)
+    } else if hovered {
+        Some(HOVER_FILL)
+    } else {
+        (index % 2 == 1).then_some(STRIPE_FILL)
+    }
 }
 
 /// A circle with an "i": the mark at the start of the status bar.
@@ -547,12 +595,7 @@ fn header_cell(ui: &mut Ui, key: SortKey, sort: Option<crate::results::Sort>) {
     ui.label(semibold(key.label(), 13.0, TEXT));
     if let Some(s) = sort.filter(|s| s.key == key) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), Sense::hover());
-        let points = if s.ascending {
-            vec![rect.left_bottom(), rect.right_bottom(), rect.center_top()]
-        } else {
-            vec![rect.left_top(), rect.right_top(), rect.center_bottom()]
-        };
-        ui.painter().add(Shape::convex_polygon(points, TEXT_MUTED, Stroke::NONE));
+        paint_chevron(ui.painter(), rect.center(), s.ascending, TEXT_MUTED);
     }
 }
 
